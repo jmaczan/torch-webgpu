@@ -11,6 +11,7 @@
 #include <c10/util/Exception.h>
 
 #include <sstream>
+#include <vector>
 
 namespace torch_webgpu::kernels
 {
@@ -348,5 +349,103 @@ namespace torch_webgpu::kernels
             p.u32(d < nd ? checked_u32(sizes[d], "size") : 1u);
         core::launch(pipeline, {wm.binding, wp.binding, wo.binding}, p.data(),
                      p.size(), grid);
+    }
+
+    bool run_cat(const std::vector<at::Tensor> &inputs, int64_t dim, const at::Tensor &out)
+    {
+        const size_t J = inputs.size();
+        const int64_t nd = out.dim();
+        const size_t es = out.element_size();
+        if (J < 2 || J > 8 || nd < 1 || nd > 4 || !out.is_contiguous() || out.numel() == 0 ||
+            out.numel() > int64_t(UINT32_MAX) || (es != 1 && es != 2 && es != 4 && es != 8))
+            return false;
+        for (const auto &t : inputs)
+            if (t.scalar_type() != out.scalar_type() || t.dim() != nd || t.numel() == 0)
+                return false;
+        const auto &limits = core::Context::get().limits();
+        if (J + 1 > limits.maxStorageBuffersPerShaderStage)
+            return false;
+        const int pad = 4 - static_cast<int>(nd);
+        const int D = static_cast<int>(dim) + pad;
+
+        core::BindingSet bs;
+        const int out_r = bs.add(out, true);
+        std::vector<int> in_r;
+        for (const auto &t : inputs)
+            in_r.push_back(bs.add(t));
+        bs.finalize();
+        for (int r : in_r)
+            if (bs.binding(r) == bs.binding(out_r))
+                return false; // (an input aliasing the output: per-input copies)
+        const auto &binds = bs.bindings();
+
+        std::ostringstream key;
+        key << "cat|" << es << '|' << J << '|' << D << '|' << bs.binding(out_r);
+        for (int r : in_r)
+            key << ',' << bs.binding(r);
+        key << '|' << binds.size();
+        auto make_source = [&]()
+        {
+            std::ostringstream s;
+            s << wgsl::prelude();
+            s << "struct Params {\n"
+                 "  n: u32, row_stride: u32, out_off: u32, _p: u32,\n"
+                 "  sizes: vec4<u32>,\n"
+                 "  ends: array<vec4<u32>, 2>,\n"
+                 "  offs: array<vec4<u32>, 2>,\n"
+                 "  strides: array<vec4<u32>, 8>,\n"
+                 "};\n";
+            for (size_t i = 0; i < binds.size(); ++i)
+            {
+                const bool o = static_cast<int>(i) == bs.binding(out_r);
+                s << "@group(0) @binding(" << i << ") var<storage, " << (o ? "read_write" : "read") << "> buf" << i
+                  << ": array<" << (o && es < 4 ? "atomic<u32>" : "u32") << ">;\n";
+            }
+            s << "@group(0) @binding(" << binds.size() << ") var<uniform> P: Params;\n";
+            for (size_t j = 0; j < J; ++j)
+                s << wgsl::raw_load_fn("ld" + std::to_string(j), "buf" + std::to_string(bs.binding(in_r[j])), es, false);
+            s << wgsl::raw_store_fn("st_o", "buf" + std::to_string(bs.binding(out_r)), es);
+            s << "@compute @workgroup_size(256)\n"
+                 "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                 "    let i = gid.x + gid.y * P.row_stride;\n"
+                 "    if (i >= P.n) { return; }\n"
+                 "    var r = i;\n"
+                 "    var idx = vec4<u32>(0u);\n"
+                 "    idx.w = r % P.sizes.w; r = r / P.sizes.w;\n"
+                 "    idx.z = r % P.sizes.z; r = r / P.sizes.z;\n"
+                 "    idx.y = r % P.sizes.y; idx.x = r / P.sizes.y;\n"
+                 "    let c = idx[" << D << "];\n";
+            for (size_t j = 0; j < J; ++j)
+            {
+                const std::string end = "P.ends[" + std::to_string(j / 4) + "][" + std::to_string(j % 4) + "]";
+                const std::string lo = j == 0 ? "0u" : "P.ends[" + std::to_string((j - 1) / 4) + "][" + std::to_string((j - 1) % 4) + "]";
+                s << "    " << (j ? "else " : "") << (j + 1 < J ? "if (c < " + end + ") " : "") << "{\n"
+                  << "        var k = idx;\n        k[" << D << "] = c - " << lo << ";\n"
+                  << "        st_o(P.out_off + i, ld" << j << "(P.offs[" << j / 4 << "][" << j % 4 << "] + dot(k, P.strides[" << j
+                  << "])));\n    }\n";
+            }
+            s << "}\n";
+            return s.str();
+        };
+        const auto &pipeline = core::get_pipeline(key.str(), make_source, "cat");
+        auto grid = core::grid_1d(static_cast<uint64_t>(out.numel()), 256);
+        core::Params p;
+        p.u32(static_cast<uint32_t>(out.numel())).u32(grid.row_stride).u32(bs.offset(out_r)).u32(0);
+        for (int d = 0; d < 4; ++d)
+            p.u32(d < pad ? 1u : checked_u32(out.size(d - pad), "size"));
+        int64_t end = 0;
+        for (size_t j = 0; j < 8; ++j)
+        {
+            if (j < J)
+                end += inputs[j].size(dim);
+            p.u32(j < J ? checked_u32(end, "cat size") : 0u);
+        }
+        for (size_t j = 0; j < 8; ++j)
+            p.u32(j < J ? bs.offset(in_r[j]) : 0u);
+        for (size_t j = 0; j < 8; ++j)
+            for (int d = 0; d < 4; ++d)
+                p.u32(j < J && d >= pad ? checked_u32(inputs[j].stride(d - pad), "stride") : 0u);
+        core::launch(pipeline, bs.buffers(), p.data(), p.size(), grid);
+        return true;
     }
 }

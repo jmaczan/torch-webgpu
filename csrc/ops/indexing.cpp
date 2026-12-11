@@ -607,6 +607,18 @@ namespace torch_webgpu::ops
         // ------------------------------------------------------------ cat
         void cat_impl(const at::ITensorListRef &tensors, int64_t dim, const Tensor &out)
         {
+            // One dispatch for the common case (same dtype, contiguous out).
+            std::vector<Tensor> parts;
+            bool legacy_empty = false;
+            for (const Tensor &t : tensors)
+            {
+                if (t.dim() == 1 && t.numel() == 0 && out.dim() != 1)
+                    legacy_empty = true;
+                else if (t.size(dim) > 0)
+                    parts.push_back(t);
+            }
+            if (!legacy_empty && kernels::run_cat(parts, dim, out))
+                return;
             int64_t offset = 0;
             for (const Tensor &t : tensors)
             {

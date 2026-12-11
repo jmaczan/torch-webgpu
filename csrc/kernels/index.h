@@ -37,4 +37,9 @@ namespace torch_webgpu::kernels
     // (`positions` = inclusive cumsum of the mask as int32).
     void run_nonzero(const at::Tensor &mask_flat, const at::Tensor &positions, const at::Tensor &out,
                      at::IntArrayRef sizes);
+
+    // torch.cat in one dispatch: out (contiguous, <= 4 dims) receives the
+    // inputs (same dtype, any strides, <= 8) along `dim`, bit-exact. Returns
+    // false (nothing launched) when a case is not covered.
+    bool run_cat(const std::vector<at::Tensor> &inputs, int64_t dim, const at::Tensor &out);
 }

@@ -77,8 +77,13 @@ namespace torch_webgpu::ops
                         ", but got ", out.dtype(), " instead");
             TORCH_CHECK(options.device() == out.device(), "Expected out tensor to have device ", options.device(),
                         ", but got ", out.device(), " instead");
+            // As PyTorch's generated resize_out: only a resized output takes the
+            // meta function's (advisory) strides / memory format; otherwise
+            // the user's tensor keeps its strides (e.g. an out= view).
             const bool resized = at::native::resize_output(out, sizes);
-            if (resized && !strides.empty())
+            if (!resized)
+                return;
+            if (!strides.empty())
             {
                 TORCH_INTERNAL_ASSERT(!options.memory_format_opt().has_value());
                 out.as_strided_(sizes, strides);
