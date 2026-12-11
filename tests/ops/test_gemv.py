@@ -220,3 +220,18 @@ def test_silu_mul_multi_linear_strided_rows():
     ref = F.linear(F.silu(gu[:, :128]) * gu[:, 128:], w)
     d = gu.to(D)
     close(torch.ops.webgpu.silu_mul_multi_linear(d[:, :128], d[:, 128:], [w.to(D)], [None]), ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M", [1, 3])
+@pytest.mark.parametrize("N,K", [(2304, 768), (768, 3072), (12, 33), (6, 10)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_conv1d_layout_half(dtype, M, N, K, bias):
+    """x @ W with half-precision W contiguous along N (GPT-2 Conv1D in
+    float16 / bfloat16): quads of columns loaded as vec2<u32>."""
+    torch.manual_seed(M + N + K)
+    x, w, b = torch.randn(M, K).to(dtype), torch.randn(K, N).to(dtype), torch.randn(N).to(dtype)
+    ref = (torch.addmm(b.float(), x.float(), w.float()) if bias else x.float() @ w.float()).to(dtype).float()
+    out = torch.addmm(b.to(D), x.to(D), w.to(D)) if bias else x.to(D) @ w.to(D)
+    assert out.dtype == dtype
+    close(out.float(), ref, 2e-2)

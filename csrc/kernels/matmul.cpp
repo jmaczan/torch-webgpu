@@ -404,7 +404,10 @@ namespace torch_webgpu::kernels
                             const c10::Scalar &beta, const c10::Scalar &alpha, bool has_bias)
     {
         const int64_t B = out.size(0), M = out.size(1), N = out.size(2), K = a.size(2);
-        if (M > 4 || a.scalar_type() != at::kFloat || w.scalar_type() != at::kFloat || N % 4 != 0)
+        // Weights load as quads of columns: vec4<f32>, or vec2<u32> of four
+        // float16 / bfloat16 (unpacked to f32).
+        const auto tw = w.scalar_type();
+        if (M > 4 || (tw != at::kFloat && tw != at::kHalf && tw != at::kBFloat16) || N % 4 != 0)
             return false;
         if (w.stride(2) != 1 || w.stride(1) % 4 != 0 || (B > 1 && w.stride(0) % 4 != 0))
             return false;
@@ -431,7 +434,7 @@ namespace torch_webgpu::kernels
         const uint32_t groups = 256 / qc;
 
         std::ostringstream key;
-        key << "gemv4n|" << M << '|' << qc << '|' << int(ta) << int(to) << int(tb) << has_bias << '|' << a_b << w_b
+        key << "gemv4n|" << M << '|' << qc << '|' << int(tw) << int(ta) << int(to) << int(tb) << has_bias << '|' << a_b << w_b
             << bias_b << out_b << binds.size();
         auto make_source = [&]()
         {
@@ -448,14 +451,23 @@ namespace torch_webgpu::kernels
                 const bool is_out = static_cast<int>(i) == out_b;
                 const bool vec = static_cast<int>(i) == w_b;
                 s << "@group(0) @binding(" << i << ") var<storage, " << (is_out ? "read_write" : "read") << "> buf" << i
-                  << ": array<" << (vec ? "vec4<f32>" : is_out && wgsl::is_subword(to) ? "atomic<u32>" : "u32") << ">;\n";
+                  << ": array<" << (vec ? (tw == at::kFloat ? "vec4<f32>" : "vec2<u32>") : is_out && wgsl::is_subword(to) ? "atomic<u32>" : "u32") << ">;\n";
             }
             s << "@group(0) @binding(" << binds.size() << ") var<uniform> P: Params;\n";
             s << wgsl::load_fn("ld_a", "buf" + std::to_string(a_b), ta, false);
             if (has_bias)
                 s << wgsl::load_fn("ld_b", "buf" + std::to_string(bias_b), tb, false);
             s << wgsl::store_fn("st_o", "buf" + std::to_string(out_b), to);
-            const std::string W = "buf" + std::to_string(w_b);
+            const std::string Wb = "buf" + std::to_string(w_b);
+            if (tw == at::kFloat)
+                s << "fn ldw(i: u32) -> vec4<f32> { return " << Wb << "[i]; }\n";
+            else
+            {
+                s << (tw == at::kHalf ? "fn up(w: u32) -> vec2<f32> { return unpack2x16float(w); }\n"
+                                      : "fn up(w: u32) -> vec2<f32> { return vec2<f32>(bitcast<f32>(w << 16u), bitcast<f32>(w & 0xffff0000u)); }\n");
+                s << "fn ldw(i: u32) -> vec4<f32> { let p = " << Wb << "[i]; return vec4<f32>(up(p.x), up(p.y)); }\n";
+            }
+            const std::string W = "ldw";
             s << "var<workgroup> red: array<vec4<f32>, " << 256 * M << ">;\n";
             s << "const QC: u32 = " << qc << "u;\nconst G: u32 = " << groups << "u;\n";
             s << "@compute @workgroup_size(256)\n"
@@ -472,10 +484,10 @@ namespace torch_webgpu::kernels
                  "    if (q < nq) {\n"
                  "        var k = g;\n"
                  "        for (; k + 3u * G < P.K; k += 4u * G) {\n"
-                 "            let v0 = " << W << "[w0 + k * swk];\n"
-                 "            let v1 = " << W << "[w0 + (k + G) * swk];\n"
-                 "            let v2 = " << W << "[w0 + (k + 2u * G) * swk];\n"
-                 "            let v3 = " << W << "[w0 + (k + 3u * G) * swk];\n";
+                 "            let v0 = " << W << "(w0 + k * swk);\n"
+                 "            let v1 = " << W << "(w0 + (k + G) * swk);\n"
+                 "            let v2 = " << W << "(w0 + (k + 2u * G) * swk);\n"
+                 "            let v3 = " << W << "(w0 + (k + 3u * G) * swk);\n";
             for (int64_t m = 0; m < M; ++m)
                 s << "            { let ab = a0 + " << m << "u * P.sa[1];\n"
                      "              acc[" << m << "] += " << wgsl::convert("ld_a(ab + k * P.sa[2])", wgsl::compute_type(ta), CT::F32)
@@ -485,7 +497,7 @@ namespace torch_webgpu::kernels
                   << " * v3; }\n";
             s << "        }\n"
                  "        for (; k < P.K; k += G) {\n"
-                 "            let v0 = " << W << "[w0 + k * swk];\n";
+                 "            let v0 = " << W << "(w0 + k * swk);\n";
             for (int64_t m = 0; m < M; ++m)
                 s << "            acc[" << m << "] += " << wgsl::convert("ld_a(a0 + " + std::to_string(m) + "u * P.sa[1] + k * P.sa[2])", wgsl::compute_type(ta), CT::F32)
                   << " * v0;\n";
