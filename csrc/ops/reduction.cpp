@@ -821,31 +821,61 @@ namespace torch_webgpu::ops
         }
 
         // ------------------------------------------------- cumsum/cumprod
-        const char *kScan = R"(
-    var carry = t_zero();
-    for (var t0 = 0u; t0 < n; t0 = t0 + 256u) {
-        let j = t0 + lid;
-        var v = t_zero();
-        if (j < n) { v = ld0(j); }
-        let sc = wg_scan(v);
-        if (j < n) { st0(j, t_add(sc, carry)); }
-        carry = t_add(carry, wg_bcast(sc, 255u));
+        // Each lane scans a contiguous segment of the row: segment totals,
+        // one workgroup scan for the lanes' offsets (exclusive, read from the
+        // neighbour, no subtraction), then the running values are written.
+        // (A workgroup-wide scan per 256 elements made long rows serial:
+        // 200k elements took ~350 us.)
+        std::string scan_body(const char *zero, const char *op, const char *wg_scan)
+        {
+            return std::string(R"(
+    let seg = (n + 255u) / 256u;
+    let b0 = min(lid * seg, n);
+    let b1 = min(b0 + seg, n);
+    var s = )") + zero + R"(;
+    for (var j = b0; j < b1; j = j + 1u) { s = )" + op + R"((s, ld0(j)); }
+    let inc = )" + wg_scan + R"((s);
+    red_f[lid] = inc;
+    workgroupBarrier();
+    var acc = )" + zero + R"(;
+    if (lid > 0u) { acc = red_f[lid - 1u]; }
+    workgroupBarrier();
+    for (var j = b0; j < b1; j = j + 1u) {
+        acc = )" + op + R"((acc, ld0(j));
+        st0(j, acc);
     })";
-        const char *kScanMul = R"(
-    var carry = t_one();
-    for (var t0 = 0u; t0 < n; t0 = t0 + 256u) {
-        let j = t0 + lid;
-        var v = t_one();
-        if (j < n) { v = ld0(j); }
-        let sc = wg_scan_mul(v);
-        if (j < n) { st0(j, t_mul(sc, carry)); }
-        carry = t_mul(carry, wg_bcast(sc, 255u));
-    })";
+        }
+        const std::string kScan = scan_body("t_zero()", "t_add", "wg_scan");
+        const std::string kScanMul = scan_body("t_one()", "t_mul", "wg_scan_mul");
 
         void scan_impl(const Tensor &self, int64_t dim, const Tensor &out, bool mul)
         {
             if (self.numel() == 0)
                 return;
+            // Few long rows (e.g. top-p sampling over a vocabulary): one
+            // workgroup per row would be serial, so scan 1024-element chunks
+            // in parallel, scan the chunk totals, and combine.
+            constexpr int64_t CH = 1024;
+            const int64_t n = self.dim() == 0 ? 1 : self.size(dim);
+            const int64_t R = self.numel() / n;
+            if (self.dim() > 0 && n >= 8 * CH && R <= 64 && out.scalar_type() != at::kBool)
+            {
+                Tensor moved = self.to(out.scalar_type()).movedim(dim, -1);
+                const auto moved_sizes = moved.sizes().vec();
+                Tensor x = moved.reshape({R, n});
+                const int64_t C = (n + CH - 1) / CH;
+                if (C * CH != n)
+                    x = at::constant_pad_nd(x, {0, C * CH - n}, mul ? 1 : 0);
+                Tensor v = x.view({R, C, CH});
+                Tensor inner = mul ? v.cumprod(-1) : v.cumsum(-1);
+                Tensor tot = inner.select(-1, CH - 1);
+                Tensor incl = mul ? tot.cumprod(-1) : tot.cumsum(-1);
+                Tensor excl = at::constant_pad_nd(incl.narrow(-1, 0, C - 1), {1, 0}, mul ? 1 : 0);
+                Tensor res = mul ? inner * excl.unsqueeze(-1) : inner + excl.unsqueeze(-1);
+                res = res.view({R, C * CH}).narrow(-1, 0, n).reshape(moved_sizes).movedim(-1, dim);
+                out.copy_(res);
+                return;
+            }
             CT ct = wgsl::compute_type(out.scalar_type());
             if (ct == CT::Bool)
                 ct = CT::I32;
