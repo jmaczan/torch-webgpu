@@ -76,6 +76,32 @@ def compare(actual, expected, atol, rtol, path="out"):
             raise AssertionError(f"{path}: {actual} != {expected}")
 
 
+def _cast_floats(x, dtype):
+    if isinstance(x, torch.Tensor):
+        return x.to(dtype) if x.is_floating_point() else x
+    if isinstance(x, (list, tuple)):
+        return type(x)(_cast_floats(v, dtype) for v in x)
+    if isinstance(x, dict):
+        return {k: _cast_floats(v, dtype) for k, v in x.items()}
+    return x
+
+
+def upcast_equivalent(op, s, dtype, actual, atol, rtol):
+    """For float16 / bfloat16: whether `actual` matches the op computed in
+    float32 and rounded to the dtype (what the GPU kernels do). The CPU's
+    native half kernels differ by machine (some accumulate in half, e.g.
+    convolutions), so this is accepted as an alternative reference."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return False
+    try:
+        ref = op(_cast_floats(s.input, torch.float32), *_cast_floats(s.args, torch.float32),
+                 **_cast_floats(s.kwargs, torch.float32))
+        compare(actual, _cast_floats(ref, dtype), atol, rtol)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def nondeterministic(op):
     # Ops whose results legitimately differ between backends.
     return op.name in {
@@ -177,7 +203,7 @@ def run_op(op, dtype, max_samples=None):
             actual = op(di, *da, **dk)
             compare(actual, expected, atol, rtol)
         except AssertionError as e:
-            if tie_equivalent(op, s, actual, expected):
+            if tie_equivalent(op, s, actual, expected) or upcast_equivalent(op, s, dtype, actual, atol, rtol):
                 continue
             return "fail", f"sample {k}: {str(e)[:300]}"
         except Exception as e:  # noqa: BLE001
@@ -228,7 +254,9 @@ def run_op_compiled(op, dtype, max_samples=None):
             compare(actual, expected, atol, rtol)
             checked += 1
         except AssertionError as e:
-            if actual is not None and tie_equivalent(op, s, actual, expected):
+            if actual is not None and (tie_equivalent(op, s, actual, expected)
+                                       or upcast_equivalent(op, s, dtype, actual, atol, rtol)):
+                checked += 1
                 continue
             return "fail", f"sample {k}: {str(e)[:300]}"
         except Exception as e:  # noqa: BLE001

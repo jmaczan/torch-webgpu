@@ -242,7 +242,22 @@ namespace torch_webgpu::core
         // devices offer): a way to test portability on a large GPU.
         const char *lim = std::getenv("TORCH_WEBGPU_LIMITS");
         const bool default_limits = lim && std::string(lim) == "default";
-        if (!default_limits)
+        // Spec defaults, but at least the core-spec compute limits the
+        // kernels are written for (256-invocation workgroups): compatibility
+        // mode (the OpenGL ES backend) defaults to 128.
+        wgpu::Limits core_defaults{};
+        if (default_limits)
+        {
+            auto at_least = [](uint32_t &field, uint32_t core, uint32_t adapter) { field = std::min(core, adapter); };
+            at_least(core_defaults.maxComputeWorkgroupSizeX, 256, adapter_limits.maxComputeWorkgroupSizeX);
+            at_least(core_defaults.maxComputeWorkgroupSizeY, 256, adapter_limits.maxComputeWorkgroupSizeY);
+            at_least(core_defaults.maxComputeWorkgroupSizeZ, 64, adapter_limits.maxComputeWorkgroupSizeZ);
+            at_least(core_defaults.maxComputeInvocationsPerWorkgroup, 256, adapter_limits.maxComputeInvocationsPerWorkgroup);
+            at_least(core_defaults.maxComputeWorkgroupStorageSize, 16384, adapter_limits.maxComputeWorkgroupStorageSize);
+            at_least(core_defaults.maxStorageBuffersPerShaderStage, 8, adapter_limits.maxStorageBuffersPerShaderStage);
+            device_desc.requiredLimits = &core_defaults;
+        }
+        else
             device_desc.requiredLimits = &adapter_limits;
         device_desc.requiredFeatureCount = features.size();
         device_desc.requiredFeatures = features.data();
@@ -283,6 +298,9 @@ namespace torch_webgpu::core
         queue_ = device_.GetQueue();
         TORCH_CHECK(device_.GetLimits(&limits_) == wgpu::Status::Success,
                     "torch_webgpu: failed to query device limits");
+        TORCH_CHECK(limits_.maxComputeInvocationsPerWorkgroup >= 256 && limits_.maxComputeWorkgroupSizeX >= 256,
+                    "torch_webgpu: the device supports workgroups of only ", limits_.maxComputeInvocationsPerWorkgroup,
+                    " invocations; torch_webgpu's kernels need 256");
 
         if (debug_enabled())
         {
