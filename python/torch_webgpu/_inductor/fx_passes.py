@@ -311,6 +311,17 @@ def _as_rows(graph, n: torch.fx.Node, rows: int, k: int) -> torch.fx.Node:
     return r
 
 
+def _prologue_fits(rows: int, k: int, dtype: torch.dtype) -> bool:
+    """Whether the fused kernel can stage the input (matmul.cpp's
+    multi_gemv_impl): a reduction buffer plus rows x k elements in
+    workgroup memory. Otherwise the fused op would run its slow eager
+    reference."""
+    from torch_webgpu import _C
+
+    limit = _C._device_info().get("max_compute_workgroup_storage_size", 16384)
+    return 4 * 256 * rows + rows * k * dtype.itemsize + 4 * MAX_ROWS <= limit
+
+
 def fuse_gemv_prologues(gm: torch.fx.GraphModule) -> int:
     """Returns the number of linears fused with their input's computation."""
     graph = gm.graph
@@ -328,6 +339,8 @@ def fuse_gemv_prologues(gm: torch.fx.GraphModule) -> int:
         if xv is None or xv.dim() != 2 or not _is_webgpu_float(xv) or xv.shape[0] > MAX_ROWS:
             continue
         rows, k = xv.shape
+        if not _prologue_fits(rows, k, xv.dtype):
+            continue
         src = _strip(x, _VIEWS)
         fake_mode = getattr(xv, "fake_mode", None)
         if fake_mode is None:

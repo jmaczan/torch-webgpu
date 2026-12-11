@@ -169,3 +169,54 @@ def test_conv1d_layout_views():
         close(x.to(D) @ wd[:, start:start + 120], x @ w[:, start:start + 120])
     wb, xb = torch.randn(3, 32, 48), torch.randn(3, 2, 32)
     close(torch.bmm(xb.to(D), wb.to(D)), torch.bmm(xb, wb))
+
+
+def _rms_ref(a, b, nw, eps, ws, bs):
+    h = a + b if b is not None else a
+    hf = h.float()
+    x = nw * (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + eps)).to(a.dtype)
+    return torch.cat([F.linear(x, w, bb) for w, bb in zip(ws, bs)], -1), h
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M", [1, 4])
+@pytest.mark.parametrize("K,Ns", [(64, [33, 7]), (896, [128]), (4864, [16])])  # (4864: f32 M=4 exceeds shared memory: reference path)
+@pytest.mark.parametrize("residual", [False, True])
+def test_rms_norm_multi_linear(dtype, M, K, Ns, residual):
+    torch.manual_seed(K + M)
+    a, b = torch.randn(M, K).to(dtype), torch.randn(M, K).to(dtype)
+    nw = (torch.rand(K) + 0.5).to(dtype)
+    ws = [(torch.randn(n, K) / K ** 0.5).to(dtype) for n in Ns]
+    bs = [torch.randn(Ns[0]).to(dtype)] + [None] * (len(Ns) - 1)
+    ref_y, ref_h = _rms_ref(a, b if residual else None, nw, 1e-6, ws, bs)
+    y, h = torch.ops.webgpu.rms_norm_multi_linear(a.to(D), b.to(D) if residual else None, nw.to(D), 1e-6,
+                                                  [w.to(D) for w in ws], [None if x is None else x.to(D) for x in bs])
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    close(y.float(), ref_y.float(), tol)
+    if residual:
+        assert torch.equal(h.cpu(), ref_h)  # the residual sum is exact
+    else:
+        assert h.numel() == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M", [1, 4])
+@pytest.mark.parametrize("K", [64, 4864])
+def test_silu_mul_multi_linear(dtype, M, K):
+    torch.manual_seed(K + M)
+    g, u = torch.randn(M, K).to(dtype), torch.randn(M, K).to(dtype)
+    ws, bs = [(torch.randn(24, K) / K ** 0.5).to(dtype)], [None]
+    x = F.silu(g.float()).to(dtype) * u
+    ref = F.linear(x, ws[0])
+    y = torch.ops.webgpu.silu_mul_multi_linear(g.to(D), u.to(D), [ws[0].to(D)], bs)
+    close(y.float(), ref.float(), 1e-4 if dtype == torch.float32 else 2e-2)
+
+
+def test_silu_mul_multi_linear_strided_rows():
+    """Gate / up as column slices of one [M, 2K] tensor (how the fused gate /
+    up projection hands them over)."""
+    gu = torch.randn(2, 256)
+    w = torch.randn(32, 128)
+    ref = F.linear(F.silu(gu[:, :128]) * gu[:, 128:], w)
+    d = gu.to(D)
+    close(torch.ops.webgpu.silu_mul_multi_linear(d[:, :128], d[:, 128:], [w.to(D)], [None]), ref)

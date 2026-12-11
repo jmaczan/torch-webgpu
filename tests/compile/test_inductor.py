@@ -306,7 +306,8 @@ def test_parallel_linears_fused():
         def forward(self, x):
             h = x * 2
             a = self.q(h) + self.k(h).repeat(1, 4) * self.v(h).repeat(1, 4)
-            return a + self.down(F.silu(self.gate(a)) * self.up(a))
+            # (not `a + down(...)`: Inductor folds that residual into addmm's bias)
+            return a * self.down(F.silu(self.gate(a)) * self.up(a))
 
     torch.manual_seed(0)
     m = Block()
@@ -319,8 +320,61 @@ def test_parallel_linears_fused():
         with torch.webgpu.profiler.profile() as p:
             cm(torch.randn(1, 64, device=D))
         names = [r.name for r in p.records]
-        assert names.count("multi_gemv") == 2, names
-        assert names.count("gemv4") == 1, names  # down projection
+        # q / k / v, gate / up, and the down projection with SiLU * up fused in
+        assert names.count("multi_gemv") == 3, names
+        assert "gemv4" not in names, names
+
+
+class _LlamaishBlock(nn.Module):
+    """Pre-norm residual block as in Hugging Face Llama / Qwen (RMSNorm
+    in float32, SwiGLU MLP)."""
+
+    def __init__(self, d=64, inner=160):
+        super().__init__()
+        self.n1, self.n2 = nn.Parameter(torch.rand(d) + 0.5), nn.Parameter(torch.rand(d) + 0.5)
+        self.q, self.k = nn.Linear(d, d), nn.Linear(d, 16)
+        self.gate, self.up = nn.Linear(d, inner, bias=False), nn.Linear(d, inner, bias=False)
+        self.down = nn.Linear(inner, d, bias=False)
+
+    @staticmethod
+    def norm(x, w):
+        dt = x.dtype
+        x = x.to(torch.float32)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return w * x.to(dt)
+
+    def forward(self, x, res):
+        h = x + res
+        n = self.norm(h, self.n1)
+        h2 = h + self.q(n) + self.k(n).repeat(1, 1, 4)
+        n = self.norm(h2, self.n2)
+        return h2 + self.down(F.silu(self.gate(n)) * self.up(n))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_gemv_prologues_fused(dtype):
+    """RMSNorm (of a residual sum) and SiLU * up computed inside the GEMVs
+    that consume them: results unchanged (intermediates rounded as the
+    unfused graph stores them), the norm / activation kernels gone."""
+    torch.manual_seed(0)
+    m = _LlamaishBlock().to(dtype)
+    cm = torch.compile(copy.deepcopy(m).to(D))
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    for rows in (1, 3):
+        x, res = torch.randn(1, rows, 64).to(dtype), torch.randn(1, rows, 64).to(dtype)
+        with torch.no_grad():
+            ref = m(x.float().to(dtype), res)
+            out = cm(x.to(D), res.to(D))
+        assert out.dtype == dtype
+        torch.testing.assert_close(out.cpu().float(), ref.float(), atol=tol, rtol=tol)
+    if torch.webgpu.profiler.is_supported():
+        x, res = torch.randn(1, 1, 64, device=D).to(dtype), torch.randn(1, 1, 64, device=D).to(dtype)
+        with torch.no_grad(), torch.webgpu.profiler.profile() as p:
+            cm(x, res)
+        names = [r.name for r in p.records]
+        # q / k with the first norm, gate / up with the second, down with SiLU * up
+        assert names.count("multi_gemv") == 3, names
+        assert "gemv4" not in names, names
 
 
 def test_gqa_repeat_kv_stripped():

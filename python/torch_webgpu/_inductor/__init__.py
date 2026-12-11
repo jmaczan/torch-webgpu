@@ -119,10 +119,12 @@ def register() -> None:
             strip_repeat_kv(gm)
             if os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION") != "1":
                 fuse_parallel_linears(gm)
-                fuse_gemv_prologues(gm)
+                if os.environ.get("TORCH_WEBGPU_NO_PROLOGUE_FUSION") != "1":
+                    fuse_gemv_prologues(gm)
 
         def uuid(self) -> Any:
-            return _backend_hash() + os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION", "")
+            return (_backend_hash() + os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION", "")
+                    + os.environ.get("TORCH_WEBGPU_NO_PROLOGUE_FUSION", ""))
 
     _fallback_unsupported_dtypes()
 

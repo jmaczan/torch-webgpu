@@ -863,9 +863,8 @@ namespace torch_webgpu::kernels
         // With a prologue, fewer lanes per row (more rows per workgroup)
         // amortize staging x over more output rows.
         uint32_t tpr = gemv_lanes_per_row(total, K * 4 / EV);
-        static const int pro_tpr = std::getenv("TORCH_WEBGPU_PRO_TPR") ? std::atoi(std::getenv("TORCH_WEBGPU_PRO_TPR")) : 64;
         if (pro)
-            tpr = std::min<uint32_t>(tpr, pro_tpr);
+            tpr = std::min<uint32_t>(tpr, 64);
         const uint32_t rows = 256 / tpr;
         const int64_t KV = K / EV;
         std::ostringstream key;
