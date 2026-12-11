@@ -8,6 +8,8 @@
 #include <ATen/ops/isin_meta.h>
 #include <ATen/ops/sort_meta.h>
 #include <ATen/ops/topk_meta.h>
+
+#include <limits>
 #include <torch/library.h>
 
 #include "kernels/sort.h"
@@ -101,6 +103,31 @@ namespace torch_webgpu::ops
             dim = at::maybe_wrap_dim(dim, self.dim());
             if (k == 0 || self.numel() == 0)
                 return;
+            // Small k of a few long rows (top-k sampling over a vocabulary):
+            // sort 1024-element chunks, keep each chunk's top k, sort those
+            // candidates. Stable sorts keep the full sort's tie order (lower
+            // index first); -inf padding sorts after real -inf (higher index).
+            constexpr int64_t CH = 1024;
+            const int64_t n = self.size(dim), R = self.numel() / n;
+            if (largest && k <= 256 && n >= 8 * CH && R <= 64 && self.is_floating_point())
+            {
+                Tensor moved = self.movedim(dim, -1);
+                auto out_sizes = moved.sizes().vec();
+                out_sizes.back() = k;
+                Tensor x = moved.reshape({R, n});
+                const int64_t C = (n + CH - 1) / CH;
+                if (C * CH != n)
+                    x = at::constant_pad_nd(x, {0, C * CH - n}, -std::numeric_limits<double>::infinity());
+                auto [v1, i1] = at::sort(x.view({R * C, CH}), true, -1, true);
+                Tensor offs = at::arange(C, i1.options()).mul_(CH).view({1, C, 1});
+                Tensor cv = v1.view({R, C, CH}).narrow(-1, 0, k).reshape({R, C * k});
+                Tensor ci = (i1.view({R, C, CH}).narrow(-1, 0, k) + offs).reshape({R, C * k});
+                auto [v2, j2] = at::sort(cv, true, -1, true);
+                Tensor jk = j2.narrow(-1, 0, k);
+                values.copy_(v2.narrow(-1, 0, k).reshape(out_sizes).movedim(-1, dim));
+                indices.copy_(ci.gather(-1, jk).reshape(out_sizes).movedim(-1, dim));
+                return;
+            }
             Tensor v = at::empty_like(self), i = at::empty_like(self, self.options().dtype(at::kLong));
             sort_impl(self, dim, largest, v, i);
             values.copy_(v.narrow(dim, 0, k));
