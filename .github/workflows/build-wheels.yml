@@ -287,12 +287,19 @@ jobs:
           auditwheel show dist_raw/*.whl
           echo "=== Repairing wheel ==="
           mkdir -p dist
-          # Exclude PyTorch libraries - they're provided by user's PyTorch installation
+          # Exclude PyTorch libraries - they're provided by user's PyTorch installation.
+          # On failure, surface auditwheel's output as annotations (readable
+          # without access to the job log).
+          set -o pipefail
           auditwheel repair dist_raw/*.whl -w dist/ --plat manylinux_2_35_x86_64 \
             --exclude libc10.so \
             --exclude libtorch.so \
             --exclude libtorch_cpu.so \
-            --exclude libtorch_python.so
+            --exclude libtorch_python.so 2>&1 | tee repair.log || {
+            tail -20 repair.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done
+            auditwheel show dist_raw/*.whl 2>&1 | tail -20 | while IFS= read -r line; do echo "::error::show: ${line:0:900}"; done
+            exit 1
+          }
           echo "=== Repaired wheel ==="
           ls -la dist/
 
@@ -300,16 +307,16 @@ jobs:
         run: |
           echo "=== Checking wheel contents ==="
           cd dist
-          unzip -l *.whl
+          python -m zipfile -l *.whl
           # Verify Dawn library is included
-          if unzip -l *.whl | grep -q "libwebgpu_dawn"; then
+          if python -m zipfile -l *.whl | grep -q "libwebgpu_dawn"; then
             echo "Dawn library found in wheel"
           else
             echo "ERROR: Dawn library NOT found in wheel!"
             exit 1
           fi
           # Verify the extension module is included
-          if unzip -l *.whl | grep -q "_C.*\.so"; then
+          if python -m zipfile -l *.whl | grep -q "_C.*\.so"; then
             echo "Extension module found in wheel"
           else
             echo "ERROR: Extension module NOT found in wheel!"
@@ -356,16 +363,16 @@ jobs:
         run: |
           echo "=== Checking wheel contents ==="
           cd dist
-          unzip -l *.whl
+          python -m zipfile -l *.whl
           # Verify Dawn library is included
-          if unzip -l *.whl | grep -q "libwebgpu_dawn"; then
+          if python -m zipfile -l *.whl | grep -q "libwebgpu_dawn"; then
             echo "Dawn library found in wheel"
           else
             echo "ERROR: Dawn library NOT found in wheel!"
             exit 1
           fi
           # Verify the extension module is included
-          if unzip -l *.whl | grep -q "_C.*\.so"; then
+          if python -m zipfile -l *.whl | grep -q "_C.*\.so"; then
             echo "Extension module found in wheel"
           else
             echo "ERROR: Extension module NOT found in wheel!"
@@ -418,16 +425,16 @@ jobs:
         run: |
           echo "=== Checking wheel contents ==="
           cd dist
-          unzip -l *.whl
+          python -m zipfile -l *.whl
           # Verify Dawn library is included
-          if unzip -l *.whl | grep -q "webgpu_dawn"; then
+          if python -m zipfile -l *.whl | grep -q "webgpu_dawn"; then
             echo "Dawn library found in wheel"
           else
             echo "ERROR: Dawn library NOT found in wheel!"
             exit 1
           fi
           # Verify the extension module is included
-          if unzip -l *.whl | grep -q "_C.*\.pyd"; then
+          if python -m zipfile -l *.whl | grep -q "_C.*\.pyd"; then
             echo "Extension module found in wheel"
           else
             echo "ERROR: Extension module NOT found in wheel!"
