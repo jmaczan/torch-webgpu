@@ -25,41 +25,33 @@ jobs:
           echo "Available disk space:"
           df -h
 
-      - name: Install dependencies
+      - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libx11-dev libx11-xcb-dev libxcb1-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
-
-      - name: Clone Dawn
-        run: |
-          git clone --depth 1 https://dawn.googlesource.com/dawn
-          echo "Dawn cloned successfully"
-
-      - name: Configure Dawn
-        run: |
-          cd dawn
-          mkdir -p out/Release
-          cmake -S . -B out/Release \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/dawn-install \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DDAWN_BUILD_MONOLITHIC_LIBRARY=SHARED \
-            -DDAWN_FETCH_DEPENDENCIES=ON \
-            -DDAWN_ENABLE_D3D11=OFF \
-            -DDAWN_ENABLE_D3D12=OFF \
-            -DDAWN_ENABLE_NULL=OFF \
-            -DDAWN_ENABLE_DESKTOP_GL=OFF \
-            -DDAWN_ENABLE_OPENGLES=OFF \
-            -DDAWN_BUILD_SAMPLES=OFF \
-            -DTINT_BUILD_TESTS=OFF \
-            -DTINT_BUILD_CMD_TOOLS=OFF
-          echo "CMake configure completed"
+          sudo apt-get install -y ninja-build libx11-dev libx11-xcb-dev libxcb1-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxi-dev
+          # Dawn needs a recent CMake and clang (as in tests.yml); GCC rejects
+          # parts of Tint.
+          python3 -m pip install --user "cmake>=3.29"
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 20
+          clang++-20 --version; ~/.local/bin/cmake --version
 
       - name: Build Dawn
+        env:
+          CC: clang-20
+          CXX: clang++-20
+          CMAKE_GENERATOR: Ninja
+          NUM_JOBS: "3"   # clang on Tint needs a few GiB per job
         run: |
-          cd dawn
-          cmake --build out/Release --target webgpu_dawn -j$(nproc)
-          echo "Build completed"
+          set -o pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          # Pinned revision (scripts/build-dawn.sh), built into dawn/out/Release.
+          ./scripts/build-dawn.sh dawn-install 2>&1 | tee dawn-build.log || {
+            grep -E "error|Error|FAILED|Killed|No space" dawn-build.log | grep -v "Werror" | tail -15 |
+              while IFS= read -r line; do echo "::error::${line:0:900}"; done
+            exit 1
+          }
 
       - name: Find and install library
         run: |
