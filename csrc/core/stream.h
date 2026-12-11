@@ -102,6 +102,15 @@ namespace torch_webgpu::core
         size_t pending_dispatches_ = 0;
         size_t pending_commands_ = 0;
         size_t max_batch_;
+        // Submits carry up to max_batch_ dispatches, but every min_batch_
+        // dispatches the stream checks whether the GPU has finished all
+        // submitted work and, if it is idle, submits at once: latency-bound
+        // loops (a sync per step) keep the GPU busy, deep queues still get
+        // large batches.
+        size_t min_batch_ = 0;
+        wgpu::Future last_submit_{};
+        bool submit_pending_ = false;
+        bool gpu_idle();
         uint64_t total_dispatches_ = 0;
         uint64_t total_submits_ = 0;
 

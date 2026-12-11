@@ -33,7 +33,8 @@ namespace torch_webgpu::core
     Stream::Stream()
     {
         auto &ctx = Context::get();
-        max_batch_ = env_size("TORCH_WEBGPU_MAX_BATCH", 128);
+        max_batch_ = std::max<size_t>(env_size("TORCH_WEBGPU_MAX_BATCH", 128), 1);
+        min_batch_ = std::min(std::max<size_t>(env_size("TORCH_WEBGPU_MIN_BATCH", 16), 1), max_batch_);
         uniform_align_ = std::max<size_t>(ctx.limits().minUniformBufferOffsetAlignment, 16);
         arena_capacity_ = align_up(env_size("TORCH_WEBGPU_UNIFORM_ARENA", 1 << 20), uniform_align_);
         arena_host_.resize(arena_capacity_);
@@ -161,7 +162,7 @@ namespace torch_webgpu::core
         ++pending_dispatches_;
         ++pending_commands_;
         ++total_dispatches_;
-        if (pending_dispatches_ >= max_batch_)
+        if (pending_dispatches_ >= max_batch_ || (pending_dispatches_ % min_batch_ == 0 && gpu_idle()))
             flush_locked();
     }
 
@@ -332,6 +333,16 @@ namespace torch_webgpu::core
         return out;
     }
 
+    bool Stream::gpu_idle()
+    {
+        if (!submit_pending_)
+            return true;
+        // A zero timeout polls without blocking.
+        if (Context::get().instance().WaitAny(last_submit_, 0) == wgpu::WaitStatus::Success)
+            submit_pending_ = false;
+        return !submit_pending_;
+    }
+
     void Stream::flush_locked()
     {
         auto &ctx = Context::get();
@@ -352,6 +363,9 @@ namespace torch_webgpu::core
         wgpu::CommandBuffer cb = encoder().Finish();
         encoder_ = nullptr;
         ctx.queue().Submit(1, &cb);
+        last_submit_ = ctx.queue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
+                                                       [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+        submit_pending_ = true;
         pending_dispatches_ = 0;
         pending_commands_ = 0;
         ++total_submits_;
@@ -371,6 +385,7 @@ namespace torch_webgpu::core
         std::lock_guard<std::recursive_mutex> g(ctx.mutex());
         flush_locked();
         wgpu::QueueWorkDoneStatus result = wgpu::QueueWorkDoneStatus::Success;
+        submit_pending_ = false; // (everything submitted is done below)
         ctx.wait(ctx.queue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
                                                  [&](wgpu::QueueWorkDoneStatus status, wgpu::StringView)
                                                  { result = status; }));

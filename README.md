@@ -102,6 +102,8 @@ print(prof.table())
 | `TORCH_WEBGPU_LIMITS=default` | Create the device with the WebGPU spec's default limits (portability testing) |
 | `TORCH_WEBGPU_FORCE_FALLBACK_ADAPTER=1` | Use a software adapter, if available |
 | `TORCH_WEBGPU_MAX_BATCH=N` | Dispatches recorded before a command buffer is submitted (default 128) |
+| `TORCH_WEBGPU_MIN_BATCH=N` | Every N dispatches, submit early if the GPU has finished all earlier work (default 16) |
+| `TORCH_WEBGPU_NO_PROLOGUE_FUSION=1` | torch.compile: keep RMSNorm / SwiGLU as separate kernels instead of computing them inside decode GEMVs |
 | `TORCH_WEBGPU_DUMP_SHADERS=dir` | Write every generated WGSL shader to `dir` |
 | `TORCH_WEBGPU_DEBUG=1` | Log adapter / device information |
 
