@@ -47,3 +47,23 @@ def test_top_p_sampling_shape():
     ref = sp.cumsum(-1) <= 0.9
     got = sp.to(D).cumsum(-1).cpu() <= 0.9
     assert (got != ref).sum() <= 2  # boundary ties within rounding
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("log", [False, True])
+def test_softmax_long_rows(dtype, log):
+    """Vocabulary-size rows (parallel reductions instead of one workgroup
+    per row), incl. -inf logits and a row that is all -inf but one."""
+    torch.manual_seed(0)
+    x = (torch.randn(3, 151936) * 5).to(dtype)
+    x[1, ::7] = float("-inf")
+    x[2] = float("-inf")
+    x[2, 11] = 0.5
+    f = (lambda t: t.log_softmax(-1)) if log else (lambda t: t.softmax(-1))
+    ref, out = f(x), f(x.to(D)).cpu()
+    assert out.dtype == ref.dtype
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out.float(), ref.float(), atol=tol, rtol=tol)
+    # dim 0 of a transposed view
+    xt = torch.randn(20000, 2)
+    torch.testing.assert_close(xt.to(D).softmax(0).cpu(), xt.softmax(0), atol=1e-6, rtol=1e-5)

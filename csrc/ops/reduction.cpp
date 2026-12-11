@@ -619,6 +619,26 @@ namespace torch_webgpu::ops
     let s = wg_sum(acc);
     for (var j = lid; j < n; j += 256u) { st0(j, ld0(j) - exp(ld1(j)) * s); })";
 
+        // Few long rows (a vocabulary's logits): one workgroup per row is
+        // serial; composed of parallel (split) reductions instead.
+        bool softmax_long_rows(const Tensor &self, int64_t dim, const Tensor &out, bool log)
+        {
+            if (self.dim() == 0)
+                return false;
+            dim = at::maybe_wrap_dim(dim, self.dim());
+            const int64_t n = self.size(dim);
+            if (n < 16384 || self.numel() / n > 64)
+                return false;
+            Tensor x = self.to(at::kFloat);
+            Tensor m = x.amax(dim, true);
+            Tensor z = x - m;
+            Tensor s = z.exp().sum(dim, true);
+            out.copy_(log ? z - s.log() : z.exp() / s);
+            return true;
+        }
+        bool softmax_long(const Tensor &self, int64_t dim, const Tensor &out) { return softmax_long_rows(self, dim, out, false); }
+        bool log_softmax_long(const Tensor &self, int64_t dim, const Tensor &out) { return softmax_long_rows(self, dim, out, true); }
+
 #define WG_SOFTMAX(ID, META, BODY, FB_F, FB_O)                                                          \
     Tensor ID##_fn(const Tensor &self, int64_t dim, bool half_to_float)                                 \
     {                                                                                                   \
@@ -631,7 +651,8 @@ namespace torch_webgpu::ops
             kernels::run_rows({self.reshape({1})}, {op.outputs_[0].reshape({1})}, {}, 0, RowOp{#ID, BODY});    \
             return std::move(op.outputs_[0]);                                                           \
         }                                                                                               \
-        kernels::run_rows({self}, {op.outputs_[0]}, {}, dim, RowOp{#ID, BODY});                         \
+        if (!ID##_long(self, dim, op.outputs_[0]))                                                      \
+            kernels::run_rows({self}, {op.outputs_[0]}, {}, dim, RowOp{#ID, BODY});                     \
         return std::move(op.outputs_[0]);                                                               \
     }                                                                                                   \
     Tensor &ID##_out_fn(const Tensor &self, int64_t dim, bool half_to_float, Tensor &out)               \
@@ -643,7 +664,7 @@ namespace torch_webgpu::ops
         const Tensor &o = op.maybe_get_output(0);                                                       \
         if (self.dim() == 0)                                                                            \
             kernels::run_rows({self.reshape({1})}, {o.reshape({1})}, {}, 0, RowOp{#ID, BODY});                 \
-        else                                                                                            \
+        else if (!ID##_long(self, dim, o))                                                              \
             kernels::run_rows({self}, {o}, {}, dim, RowOp{#ID, BODY});                                  \
         op.finish();                                                                                    \
         return out;                                                                                     \
