@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <string_view>
 
 #include "core/binding_set.h"
 #include "core/context.h"
@@ -16,6 +17,8 @@ namespace torch_webgpu::kernels
         for (const auto &o : ops)
             regs.push_back(set.add(o.t, o.written));
         set.finalize();
+        auto is_vec4 = [](const Operand &o)
+        { return std::string_view(o.type) == "vec4<f32>"; };
         std::string key = std::string("kit|") + label + "|" + variant;
         for (int r : regs)
             key += "|" + std::to_string(set.binding(r));
@@ -30,9 +33,19 @@ namespace torch_webgpu::kernels
             s << ", };\n";
             // Operands sharing a buffer share its binding: all are
             // declared as u32 words and converted on access.
+            // (vec4 operands have a binding of their own.)
+            std::vector<const char *> words(set.bindings().size(), "u32");
+            for (size_t k = 0; k < ops.size(); ++k)
+                if (is_vec4(ops[k]))
+                {
+                    const int b = set.binding(regs[k]);
+                    TORCH_CHECK(std::count_if(regs.begin(), regs.end(), [&](int r) { return set.binding(r) == b; }) == 1,
+                                "torch_webgpu: a vec4 operand shares its buffer");
+                    words[b] = "vec4<f32>";
+                }
             for (size_t b = 0; b < set.bindings().size(); ++b)
                 s << "@group(0) @binding(" << b << ") var<storage, " << (set.bindings()[b].written ? "read_write" : "read") << "> b" << b
-                  << ": array<u32>;\n";
+                  << ": array<" << words[b] << ">;\n";
             s << "@group(0) @binding(" << set.bindings().size() << ") var<uniform> P: Params;\n";
             for (size_t k = 0; k < ops.size(); ++k)
             {
@@ -43,7 +56,7 @@ namespace torch_webgpu::kernels
                   << "_at(b, i, j)]); }\n";
                 if (ops[k].written)
                     s << "fn " << n << "_st(b: u32, i: u32, j: u32, x: " << ty << ") { " << v << "[" << n
-                      << "_at(b, i, j)] = bitcast<u32>(x); }\n";
+                      << "_at(b, i, j)] = bitcast<" << (is_vec4(ops[k]) ? ty : "u32") << ">(x); }\n";
             }
             s << body;
             return s.str(); },
@@ -59,9 +72,12 @@ namespace torch_webgpu::kernels
             u(a);
         for (size_t k = 0; k < ops.size(); ++k)
         {
-            u(set.offset(regs[k]));
+            const int64_t unit = is_vec4(ops[k]) ? 4 : 1, dims = ops[k].t.dim() - (unit == 4);
+            TORCH_CHECK(unit == 1 || (ops[k].t.size(-1) == 4 && ops[k].t.stride(-1) == 1 && set.offset(regs[k]) % 4 == 0),
+                        "torch_webgpu: unaligned vec4 operand");
+            u(set.offset(regs[k]) / unit);
             for (int64_t d = 0; d < 3; ++d)
-                u(d < ops[k].t.dim() ? ops[k].t.stride(d) : 0);
+                u(d < dims ? ops[k].t.stride(d) / unit : 0);
         }
         p.align16();
         core::launch(pipeline, set.buffers(), p.data(), p.size(), grid);

@@ -89,10 +89,13 @@ Phases: (1) completeness and correctness, (2) per-op performance,
    CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel
    shader is ~2/3 of it: one workgroup, so a wider split needs
    communication-avoiding pivoting.
-   Recurrent networks run one step at a time: a two-layer LSTM over 64 steps
-   takes ~2100 dispatches per training step (53 ms against 35 ms on the CPU,
-   shared GPU). A whole-sequence kernel with one weight-gradient product per
-   layer would remove most of them.
+   Recurrent networks run a layer and direction as one op
+   (`csrc/ops/rnn_sequence.cpp`): hidden sizes up to 128 walk all steps in
+   one dispatch, larger ones take one dispatch per step, and each weight
+   gradient is one product. Training a two-layer LSTM (hidden 128, 64 steps,
+   batch 32) went from 39 to 5 ms (23 ms on the CPU; shared GPU). Still on
+   the per-step cells: `proj_size`, torch.func transforms and double backward.
+   `TORCH_WEBGPU_RNN=composite|steps|matmul` forces a path.
 6. **Robustness**: a one-off hang seen once in the compiler tests; recheck
    the Dawn lazy-clear race workaround when upgrading Dawn. (The segfault at
    process exit was the NVIDIA driver's background shader compiler racing
