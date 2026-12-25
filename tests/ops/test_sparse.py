@@ -57,7 +57,7 @@ def mm_reduce(d, reduce):
     a = X.clone()
     a[1] = 0
     a = a.to(d).to_sparse_csr().requires_grad_()
-    b = M.to(d).requires_grad_()
+    b = M.clone().to(d).requires_grad_()
     out = torch.sparse.mm(a, b, reduce)
     (out * torch.arange(15.0, device=d).view(3, 5)).sum().backward()
     return [out, a.grad, b.grad]
