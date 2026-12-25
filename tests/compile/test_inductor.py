@@ -190,6 +190,7 @@ SPECIAL_VALUE_CASES = {
     "x_div_0": lambda a: a / 0,
     "zero_div_x": lambda a: (a * 0) / a,
     "x_minus_x_inf": lambda a: (a + float("inf")) - (a + float("inf")),
+    "sum_div_itself": lambda a: (a + 1) / (a + 1),
     "inf_times_x": lambda a: a * float("inf"),
     "reciprocal": lambda a: a.reciprocal(),
     "empty_mean": lambda a: a[:0].mean(),

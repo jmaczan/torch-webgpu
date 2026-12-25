@@ -160,7 +160,8 @@ class WGSLKernelRunner:
     def __init__(self, name: str, source: str, buffers, nparams: int, block: int, error_flag: bool = False) -> None:
         self.name = name
         self.source = source
-        self.buffers = [(n, getattr(torch, d), w, a) for n, d, w, a in buffers]
+        # float64 CPU scalars are staged as float32 (see _launch_slow).
+        self.buffers = [(n, torch.float32 if d == "float64" else getattr(torch, d), w, a) for n, d, w, a in buffers]
         self.nparams = nparams
         self.block = block
         self.error_flag = error_flag
@@ -198,7 +199,7 @@ class WGSLKernelRunner:
                 if staged is None:
                     tensors = list(tensors)
                     staged = []
-                tensors[i] = t.to("webgpu")
+                tensors[i] = t.to("webgpu", torch.float32 if t.dtype == torch.float64 else t.dtype)
                 if self.buffers[i][2]:
                     staged.append((t, tensors[i]))
         if not _C._wgsl_launch(self.kid, tensors, params, grid, self.error_flag, False):

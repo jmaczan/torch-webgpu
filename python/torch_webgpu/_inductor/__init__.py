@@ -127,6 +127,8 @@ def register() -> None:
                     + os.environ.get("TORCH_WEBGPU_NO_PROLOGUE_FUSION", ""))
 
     _fallback_unsupported_dtypes()
+    _limit_kernel_buffers()
+    _evaluate_identity()
 
     @torch.library.register_fake("webgpu::multi_linear")
     def _multi_linear_fake(x, weights, biases):
@@ -154,9 +156,7 @@ def register() -> None:
         @staticmethod
         def max_buffers() -> int:
             # Storage bindings per kernel (one is kept for the error flag).
-            from torch_webgpu import _C
-
-            return int(_C._device_info().get("max_storage_buffers_per_shader_stage", 8)) - 1
+            return _max_kernel_buffers()
 
         def uuid(self) -> Any:
             return f"torch_webgpu.WebGPUChoices.v1.{self.max_buffers()}"
@@ -229,6 +229,62 @@ def _fallback_unsupported_dtypes() -> None:
         return _needs_eager(t, node) or orig(t, node)
 
     lowering.unsupported_input_tensor = unsupported_input_tensor
+
+
+def _max_kernel_buffers() -> int:
+    from .. import _C
+
+    return int(_C._device_info().get("max_storage_buffers_per_shader_stage", 8)) - 1
+
+
+def _limit_kernel_buffers() -> None:
+    """Keeps single graph nodes within the device's storage buffer limit.
+    Inductor inlines unrealized inputs without counting the buffers they
+    read (e.g. a concatenation of eight embedding lookups reads sixteen):
+    before a node would exceed the limit, its largest inputs are realized."""
+    from torch._inductor import config, ir
+    from torch._inductor.graph import GraphLowering
+
+    orig_fetch = GraphLowering.fetch_args_kwargs_from_env
+    orig_run = GraphLowering.run_node
+
+    def on_webgpu(n: Any) -> bool:
+        val = n.meta.get("val")
+        vals = val if isinstance(val, (list, tuple)) else (val,)
+        return any(isinstance(v, torch.Tensor) and v.device.type == "webgpu" for v in vals)
+
+    def fetch(self: Any, n: Any) -> Any:
+        args, kwargs = orig_fetch(self, n)
+        if n.op != "call_function" or not on_webgpu(n):
+            return args, kwargs
+        limit = _max_kernel_buffers() - 1  # one is the output
+        boxes = [x for x in torch.utils._pytree.tree_leaves((args, kwargs)) if isinstance(x, ir.TensorBox)]
+        # num_reads is cheap and counts at least the distinct buffers.
+        if sum(x.num_reads() for x in boxes) > limit:
+            for x in sorted(boxes, key=lambda x: -len(x.get_read_names())):
+                if len({name for b in boxes for name in b.get_read_names()}) <= limit:
+                    break
+                x.realize()
+        return args, kwargs
+
+    def run_node(self: Any, n: Any) -> Any:
+        if n.target is torch.ops.aten.cat.default and on_webgpu(n):
+            most = min(config.max_pointwise_cat_inputs, _max_kernel_buffers() - 1)
+            with config.patch(max_pointwise_cat_inputs=most):
+                return orig_run(self, n)
+        return orig_run(self, n)
+
+    GraphLowering.fetch_args_kwargs_from_env = fetch
+    GraphLowering.run_node = run_node
+
+
+def _evaluate_identity() -> None:
+    """torch.utils._sympy's Identity(0) + 1 can't be evaluated numerically,
+    so Min / Max over it raise "not comparable" (position + 1 lookups)."""
+    from torch.utils._sympy.functions import Identity
+
+    if "_eval_evalf" not in Identity.__dict__:
+        Identity._eval_evalf = lambda self, prec: self.args[0]._evalf(prec)
 
 
 _hash: str | None = None

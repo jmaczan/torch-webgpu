@@ -227,7 +227,7 @@ PYBIND11_MODULE(_C, m)
                 if (b.map[i] != static_cast<int>(i))
                     return 1;
             std::vector<core::BufferBinding> &bufs = b.buffers;
-            const size_t pbase = (n + 3) / 4 * 4;
+            const size_t pbase = (std::max<size_t>(n, 1) + 3) / 4 * 4;
             const size_t kbase = pbase + (params.size() + 3) / 4 * 4;
             std::vector<uint32_t> words(kbase + 4, 0u);
             for (size_t i = 0; i < n; ++i)
@@ -267,7 +267,7 @@ PYBIND11_MODULE(_C, m)
                     if (b.map[i] != static_cast<int>(i))
                         return false;
             std::vector<core::BufferBinding> bufs = b.buffers;
-            std::vector<uint32_t> words((n + 3) / 4 * 4 + (params.size() + 3) / 4 * 4, 0u);
+            std::vector<uint32_t> words((std::max<size_t>(n, 1) + 3) / 4 * 4 + (params.size() + 3) / 4 * 4, 0u);
             for (size_t i = 0; i < n; ++i)
                 words[i] = b.regs[i] >= 0 ? b.bs.offset(b.regs[i]) : 0u;
             // Optional device error flag (array<atomic<u32>>) after the tensor
@@ -275,7 +275,7 @@ PYBIND11_MODULE(_C, m)
             // out-of-bounds index (raised as IndexError at the next sync).
             if (error_flag)
                 bufs.push_back({core::Stream::get().index_error_flag()});
-            const size_t pbase = (n + 3) / 4 * 4;
+            const size_t pbase = (std::max<size_t>(n, 1) + 3) / 4 * 4;
             for (size_t j = 0; j < params.size(); ++j)
             {
                 TORCH_CHECK(params[j] >= INT32_MIN && params[j] <= UINT32_MAX, "_wgsl_launch: parameter out of 32-bit range");

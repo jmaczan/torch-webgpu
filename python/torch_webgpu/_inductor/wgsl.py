@@ -62,6 +62,10 @@ _CT = {
     torch.uint8: "i32",
     torch.bool: "bool",
     torch.int64: "i64",
+    # Only reached by zero-dim CPU tensors feeding a kernel, which the
+    # runtime stages on the device as float32 (float64 tensors on webgpu run
+    # eagerly).
+    torch.float64: "f32",
 }
 
 
@@ -188,7 +192,9 @@ fn inf_f() -> f32 { return bitcast<f32>(INF_BITS); }"""
 _UNIFORM_SPECIALS = """fn nan_f() -> f32 { return bitcast<f32>(P.k.x); }
 fn inf_f() -> f32 { return bitcast<f32>(P.k.y); }
 // Identity the compiler can't see through (P.k.z is 0).
-fn opq(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) | P.k.z); }"""
+fn opq(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) | P.k.z); }
+// A second one: opq(opq(x)) is opq(x) to the compiler (P.k.w is 0 too).
+fn opq2(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ P.k.w); }"""
 
 
 def opaque_math() -> str:
@@ -370,10 +376,16 @@ def _binary(op: str, i64fn: str, a: Any, b: Any, boolop: str | None = None) -> s
     if t == "f32" and x == y:
         # x - x (or x + x, x * x) on one value: fast-math folds x - x to 0,
         # which is wrong for Inf / NaN.
-        y = f"opq({y})"
+        y = f"opq2({y})"
     elif t == "f32" and op == "*" and (x in _ZEROS or y in _ZEROS):
         # x * 0 folds to 0 (NaN for x = Inf / NaN).
         x, y = (f"opq({x})", y) if x in _ZEROS else (x, f"opq({y})")
+    if t == "f32" and op in "+-":
+        # Drivers regroup sums across statements: (x + -1e4) - m becomes
+        # x + (-1e4 - m), and every operand picks up the rounding error of
+        # the large ones. The barrier keeps each sum as written (a product
+        # inside it can still form a fused multiply-add).
+        return f"opq({x} {op} {y})"
     return f"({x} {op} {y})"
 
 
@@ -526,14 +538,14 @@ class WGSLOverrides(OpOverrides):
         # Both operands go through opq(): drivers compile with fast-math and
         # would fold x / x to 1, 0 / x to 0 and x / 0.0 to garbage.
         x, y = _float_args(a, b)
-        return f"(opq({x}) / opq({y}))"
+        return f"(opq({x}) / opq2({y}))"
 
     int_truediv = truediv
 
     @staticmethod
     def div_rn(a: Any, b: Any) -> str:
         x, y = _float_args(a, b)
-        return f"(opq({x}) / opq({y}))"
+        return f"(opq({x}) / opq2({y}))"
 
     @staticmethod
     def floordiv(a: Any, b: Any) -> str:
@@ -552,7 +564,7 @@ class WGSLOverrides(OpOverrides):
         if t == "i64":
             return f"i64_div_trunc({x}, {y})"
         if t == "f32":
-            return f"trunc(opq({x}) / opq({y}))"
+            return f"trunc(opq({x}) / opq2({y}))"
         return f"({x} / {y})"
 
     @staticmethod
