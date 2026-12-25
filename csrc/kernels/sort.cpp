@@ -18,10 +18,6 @@ namespace torch_webgpu::kernels
     namespace
     {
         constexpr uint32_t kWG = 256;
-        // Elements per workgroup in shared-memory bitonic stages (keys up to
-        // 8 bytes + 4-byte indices: 12 KiB, within the spec-minimum 16 KiB).
-        constexpr int64_t kLocalBlock = 1024;
-
         // Key ordering helpers: NaN is the largest value.
         std::string key_ops(CT ct)
         {
@@ -45,157 +41,208 @@ namespace torch_webgpu::kernels
         }
     }
 
-    void run_sort_rows(const at::Tensor &keys, const at::Tensor &indices, bool descending)
+    // Bitonic sort of (key, index) elements: keys become unsigned integers
+    // whose order is the requested one (NaN largest, -0 == 0, complemented for
+    // descending sorts), ties compare the index, which makes the sort stable.
+    // The sorted values are fetched from `keys` by index.
+    void run_sort_rows(const at::Tensor &keys, const at::Tensor &values, const at::Tensor &indices, bool descending)
     {
-        TORCH_INTERNAL_ASSERT(keys.dim() == 2 && keys.is_contiguous() && indices.is_contiguous());
-        TORCH_INTERNAL_ASSERT(indices.scalar_type() == at::kInt);
+        TORCH_INTERNAL_ASSERT(keys.dim() == 2 && keys.is_contiguous() && values.is_contiguous() && indices.is_contiguous());
+        TORCH_INTERNAL_ASSERT(values.scalar_type() == keys.scalar_type());
         const int64_t R = keys.size(0), n = keys.size(1);
         if (R == 0 || n == 0)
             return;
         const int64_t N = next_pow2(n);
-        const CT ct = wgsl::compute_type(keys.scalar_type());
-        TORCH_INTERNAL_ASSERT(c10::elementSize(keys.scalar_type()) >= 4, "sort keys must be 32 or 64 bit");
+        const bool wide = keys.scalar_type() == at::kLong, idx64 = indices.scalar_type() == at::kLong;
+        TORCH_INTERNAL_ASSERT(wide || keys.scalar_type() == at::kFloat || keys.scalar_type() == at::kInt);
         checked_u32(R * N, "sort size");
 
-        // Scratch rows padded to a power of two (fresh buffers: offset 0).
-        // Indices start as 0..N-1; padding slots (index >= n) sort last.
-        at::Tensor kp = at::empty({R, N}, keys.options());
-        at::Tensor ip = at::empty({R, N}, indices.options());
-        kp.narrow(1, 0, n).copy_(keys);
-        ip.copy_(at::arange(N, indices.options()).expand({R, N}));
+        // Elements a workgroup sorts in shared memory (at most the spec's
+        // minimum of 16 KiB; larger blocks were slower).
+        constexpr int64_t kBlock = 1024;
+        const int64_t LB = std::min(kBlock, N), esize = wide ? 16 : 8;
 
-        std::ostringstream key;
-        key << "bitonic|" << int(keys.scalar_type()) << descending;
-        auto make_source = [&]()
-        {
-            std::ostringstream s;
-            s << wgsl::prelude() << math_wgsl() << key_ops(ct);
-            s << "struct Params { R: u32, N: u32, n: u32, k: u32, j: u32, row_stride: u32, half: u32, _p: u32, };\n"
-              << "@group(0) @binding(0) var<storage, read_write> bk: array<u32>;\n"
-              << "@group(0) @binding(1) var<storage, read_write> bi: array<u32>;\n"
-              << "@group(0) @binding(2) var<uniform> P: Params;\n";
-            s << wgsl::load_fn("ldk", "bk", keys.scalar_type(), false) << wgsl::store_fn("stk", "bk", keys.scalar_type());
-            const char *T = wgsl::type_name(ct);
-            // after(a, b): element a belongs after element b in the final order.
-            s << "fn after(ka: " << T << ", ia: u32, kb: " << T << ", ib: u32) -> bool {\n"
-              << "    if (ia >= P.n) { return ib < P.n || ia > ib; }\n"
-              << "    if (ib >= P.n) { return false; }\n";
-            if (descending)
-                s << "    if (key_lt(ka, kb)) { return true; }\n    if (key_lt(kb, ka)) { return false; }\n";
-            else
-                s << "    if (key_lt(kb, ka)) { return true; }\n    if (key_lt(ka, kb)) { return false; }\n";
-            s << "    return ia > ib;\n}\n";
-            s << "@compute @workgroup_size(" << kWG << ")\n"
-              << "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
-              << "    let t = gid.x + gid.y * P.row_stride;\n"
-              << "    if (t >= P.R * P.half) { return; }\n"
-              << "    let r = t / P.half;\n"
-              << "    let tt = t % P.half;\n"
-              << "    let l = (tt / P.j) * 2u * P.j + (tt % P.j);\n"
-              << "    let h = l + P.j;\n"
-              << "    let base = r * P.N;\n"
-              << "    let up = (l & P.k) == 0u;\n"
-              << "    let ka = ldk(base + l);\n    let kb = ldk(base + h);\n"
-              << "    let ia = bi[base + l];\n    let ib = bi[base + h];\n"
-              << "    let sw = select(after(kb, ib, ka, ia), after(ka, ia, kb, ib), up);\n"
-              << "    if (sw) {\n"
-              << "        stk(base + l, kb); stk(base + h, ka);\n"
-              << "        bi[base + l] = ib; bi[base + h] = ia;\n"
-              << "    }\n}\n";
-            return s.str();
-        };
-        const auto &pipeline = core::get_pipeline(key.str(), make_source, "bitonic_sort");
+        const std::string E = wide ? "vec4<u32>" : "vec2<u32>";
+        // gt(a, b): a belongs after b in ascending order of the elements.
+        const std::string gt = wide ? "fn gt(a: vec4<u32>, b: vec4<u32>) -> bool {\n"
+                                      "    return a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z)));\n}\n"
+                                    : "fn gt(a: vec2<u32>, b: vec2<u32>) -> bool { return a.x > b.x || (a.x == b.x && a.y > b.y); }\n";
 
-        // Stages with stride j < LB run inside a workgroup on a block of LB
-        // elements held in shared memory (one dispatch for all of them);
-        // only larger strides need a global pass each.
-        const int64_t LB = std::min<int64_t>(N, kLocalBlock);
-        std::ostringstream lkey;
-        lkey << "bitonic_local|" << int(keys.scalar_type()) << descending;
-        auto make_local = [&]()
-        {
-            std::ostringstream s;
-            s << wgsl::prelude() << math_wgsl() << key_ops(ct);
-            s << "struct Params { R: u32, N: u32, n: u32, LB: u32, k_first: u32, k_last: u32, nblocks: u32, _p: u32, };\n"
-              << "@group(0) @binding(0) var<storage, read_write> bk: array<u32>;\n"
-              << "@group(0) @binding(1) var<storage, read_write> bi: array<u32>;\n"
-              << "@group(0) @binding(2) var<uniform> P: Params;\n";
-            s << wgsl::load_fn("ldk", "bk", keys.scalar_type(), false) << wgsl::store_fn("stk", "bk", keys.scalar_type());
-            const char *T = wgsl::type_name(ct);
-            s << "fn after(ka: " << T << ", ia: u32, kb: " << T << ", ib: u32) -> bool {\n"
-              << "    if (ia >= P.n) { return ib < P.n || ia > ib; }\n"
-              << "    if (ib >= P.n) { return false; }\n";
-            if (descending)
-                s << "    if (key_lt(ka, kb)) { return true; }\n    if (key_lt(kb, ka)) { return false; }\n";
-            else
-                s << "    if (key_lt(kb, ka)) { return true; }\n    if (key_lt(ka, kb)) { return false; }\n";
-            s << "    return ia > ib;\n}\n";
-            s << "var<workgroup> sk: array<" << T << ", " << kLocalBlock << ">;\n"
-              << "var<workgroup> si: array<u32, " << kLocalBlock << ">;\n"
-              << "@compute @workgroup_size(" << kWG << ")\n"
-              << "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,\n"
-              << "        @builtin(num_workgroups) nwg: vec3<u32>) {\n"
-              << "    let blk = wid.x + wid.y * nwg.x;\n"
-              << "    if (blk >= P.nblocks) { return; }\n"
-              << "    let bpr = P.N / P.LB;\n"
-              << "    let r = blk / bpr;\n    let b0 = (blk % bpr) * P.LB;\n"
-              << "    let base = r * P.N + b0;\n"
-              << "    for (var e = lid.x; e < P.LB; e += " << kWG << "u) { sk[e] = ldk(base + e); si[e] = bi[base + e]; }\n"
-              << "    workgroupBarrier();\n"
-              << "    for (var k = P.k_first; k <= P.k_last; k = k << 1u) {\n"
-              << "        var j = min(k >> 1u, P.LB >> 1u);\n"
-              << "        loop {\n"
-              << "            if (j == 0u) { break; }\n"
-              << "            for (var t = lid.x; t < P.LB / 2u; t += " << kWG << "u) {\n"
-              << "                let l = (t / j) * 2u * j + (t % j);\n"
-              << "                let h = l + j;\n"
-              << "                let up = ((b0 + l) & k) == 0u;\n"
-              << "                let ka = sk[l];\n                let kb = sk[h];\n"
-              << "                let ia = si[l];\n                let ib = si[h];\n"
-              << "                if (select(after(kb, ib, ka, ia), after(ka, ia, kb, ib), up)) {\n"
-              << "                    sk[l] = kb; sk[h] = ka; si[l] = ib; si[h] = ia;\n"
-              << "                }\n"
-              << "            }\n"
-              << "            workgroupBarrier();\n"
-              << "            j = j >> 1u;\n"
-              << "        }\n"
-              << "    }\n"
-              << "    for (var e = lid.x; e < P.LB; e += " << kWG << "u) { stk(base + e, sk[e]); bi[base + e] = si[e]; }\n"
-              << "}\n";
-            return s.str();
-        };
-        const auto &local = core::get_pipeline(lkey.str(), make_local, "bitonic_local");
+        // Rows padded to a power of two, as elements (unless one shared-memory
+        // pass does it all). Padding has the largest key and index.
+        at::Tensor elems = N > LB ? at::empty({R * N * esize / 4}, keys.options().dtype(at::kInt)) : at::Tensor();
 
-        const uint32_t half = static_cast<uint32_t>(N / 2);
-        auto grid = core::grid_1d(static_cast<uint64_t>(R) * half, kWG);
-        const std::vector<core::BufferBinding> bufs{core::window_of(kp).binding, core::window_of(ip).binding};
-        const uint32_t nblocks = static_cast<uint32_t>(R * (N / LB));
-        const uint32_t maxd = core::Context::get().limits().maxComputeWorkgroupsPerDimension;
-        core::Grid lgrid;
-        lgrid.x = std::min(nblocks, maxd);
-        lgrid.y = (nblocks + lgrid.x - 1) / lgrid.x;
-        auto run_local = [&](int64_t k_first, int64_t k_last)
+        // Strides below LB run inside a workgroup, one dispatch for all of
+        // them. The first pass encodes the keys, the last one stores results.
+        auto run_local = [&](int64_t k_first, int64_t k_last, bool first, bool last)
         {
+            std::ostringstream key;
+            key << "bitonic_local|" << int(keys.scalar_type()) << descending << first << last << idx64;
+            auto make = [&]()
+            {
+                std::ostringstream s;
+                int b = 0;
+                s << "struct Params { R: u32, N: u32, n: u32, LB: u32, k_first: u32, k_last: u32, nblocks: u32, off_k: u32,\n"
+                     "                off_v: u32, off_i: u32, _p0: u32, _p1: u32, };\n";
+                if (!(first && last))
+                    s << "@group(0) @binding(" << b++ << ") var<storage, read_write> be: array<" << E << ">;\n";
+                if (first || last)
+                    s << "@group(0) @binding(" << b++ << ") var<storage, read> bk: array<u32>;\n";
+                if (last)
+                {
+                    s << "@group(0) @binding(" << b++ << ") var<storage, read_write> bv: array<u32>;\n";
+                    s << "@group(0) @binding(" << b++ << ") var<storage, read_write> bi: array<u32>;\n";
+                }
+                s << "@group(0) @binding(" << b << ") var<uniform> P: Params;\n" << gt;
+                const char *flip = descending ? "~" : "";
+                if (first)
+                {
+                    s << "fn encode(r: u32, i: u32) -> " << E << " {\n"
+                      << "    if (i >= P.n) { return " << E << (wide ? "(0xffffffffu, 0xffffffffu, i, 0u)" : "(0xffffffffu, i)") << "; }\n"
+                      << "    let e = r * P.n + i;\n";
+                    if (wide)
+                        s << "    let lo = bk[P.off_k * 2u + 2u * e];\n    let hi = bk[P.off_k * 2u + 2u * e + 1u] ^ 0x80000000u;\n"
+                          << "    return vec4<u32>(" << flip << "hi, " << flip << "lo, i, 0u);\n}\n";
+                    else if (keys.scalar_type() == at::kInt)
+                        s << "    return vec2<u32>(" << flip << "(bk[P.off_k + e] ^ 0x80000000u), i);\n}\n";
+                    else
+                        s << "    var x = bk[P.off_k + e];\n"
+                             "    if (x == 0x80000000u) { x = 0u; }\n"
+                             "    x = select(x | 0x80000000u, ~x, x >= 0x80000000u);\n"
+                             "    if ((bk[P.off_k + e] & 0x7fffffffu) > 0x7f800000u) { x = 0xffffffffu; }\n"
+                          << "    return vec2<u32>(" << flip << "x, i);\n}\n";
+                }
+                s << "var<workgroup> S: array<" << E << ", " << kBlock << ">;\n"
+                  << "@compute @workgroup_size(" << kWG << ")\n"
+                  << "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,\n"
+                     "        @builtin(num_workgroups) nwg: vec3<u32>) {\n"
+                     "    let blk = wid.x + wid.y * nwg.x;\n"
+                     "    if (blk >= P.nblocks) { return; }\n"
+                     "    let bpr = P.N / P.LB;\n"
+                     "    let r = blk / bpr;\n    let b0 = (blk % bpr) * P.LB;\n"
+                  << "    for (var e = lid.x; e < P.LB; e += " << kWG << "u) { S[e] = " << (first ? "encode(r, b0 + e)" : "be[r * P.N + b0 + e]") << "; }\n"
+                  << "    workgroupBarrier();\n"
+                     "    for (var k = P.k_first; k <= P.k_last; k = k << 1u) {\n"
+                     "        for (var j = min(k >> 1u, P.LB >> 1u); j > 0u; j = j >> 1u) {\n"
+                  << "            for (var t = lid.x; t < P.LB / 2u; t += " << kWG << "u) {\n"
+                  << "                let l = (t / j) * 2u * j + (t % j);\n"
+                     "                let h = l + j;\n"
+                     "                let a = S[l];\n                let b = S[h];\n"
+                     // (all elements differ, so "not greater" is "less")
+                     "                if (gt(a, b) == (((b0 + l) & k) == 0u)) { S[l] = b; S[h] = a; }\n"
+                     "            }\n"
+                     "            workgroupBarrier();\n"
+                     "        }\n"
+                     "    }\n"
+                  << "    for (var e = lid.x; e < P.LB; e += " << kWG << "u) {\n";
+                if (last)
+                {
+                    s << "        let i = b0 + e;\n        if (i >= P.n) { break; }\n"
+                      << "        let pos = S[e]." << (wide ? "z" : "y") << ";\n        let o = r * P.n + i;\n        let k = r * P.n + pos;\n";
+                    if (wide)
+                        s << "        bv[(P.off_v + o) * 2u] = bk[(P.off_k + k) * 2u];\n        bv[(P.off_v + o) * 2u + 1u] = bk[(P.off_k + k) * 2u + 1u];\n";
+                    else
+                        s << "        bv[P.off_v + o] = bk[P.off_k + k];\n";
+                    if (idx64)
+                        s << "        bi[(P.off_i + o) * 2u] = pos;\n        bi[(P.off_i + o) * 2u + 1u] = 0u;\n";
+                    else
+                        s << "        bi[P.off_i + o] = pos;\n";
+                }
+                else
+                    s << "        be[r * P.N + b0 + e] = S[e];\n";
+                s << "    }\n}\n";
+                return s.str();
+            };
+            const auto &pipeline = core::get_pipeline(key.str(), make, "sort_local");
+            std::vector<core::BufferBinding> bufs;
+            uint32_t off_k = 0, off_v = 0, off_i = 0;
+            auto bind = [&](const at::Tensor &t, uint32_t &off)
+            {
+                const auto w = core::window_of(t);
+                bufs.push_back(w.binding);
+                off = w.offset;
+            };
+            uint32_t none = 0;
+            if (!(first && last))
+                bind(elems, none);
+            if (first || last)
+                bind(keys, off_k);
+            if (last)
+            {
+                bind(values, off_v);
+                bind(indices, off_i);
+            }
+            const uint32_t nblocks = static_cast<uint32_t>(R * (N / LB));
+            const uint32_t maxd = core::Context::get().limits().maxComputeWorkgroupsPerDimension;
+            core::Grid grid;
+            grid.x = std::min(nblocks, maxd);
+            grid.y = (nblocks + grid.x - 1) / grid.x;
             core::Params p;
-            p.u32(static_cast<uint32_t>(R)).u32(static_cast<uint32_t>(N)).u32(static_cast<uint32_t>(n));
-            p.u32(static_cast<uint32_t>(LB)).u32(static_cast<uint32_t>(k_first)).u32(static_cast<uint32_t>(k_last));
-            p.u32(nblocks).u32(0);
-            core::launch(local, bufs, p.data(), p.size(), lgrid);
+            p.u32(static_cast<uint32_t>(R)).u32(static_cast<uint32_t>(N)).u32(static_cast<uint32_t>(n)).u32(static_cast<uint32_t>(LB));
+            p.u32(static_cast<uint32_t>(k_first)).u32(static_cast<uint32_t>(k_last)).u32(nblocks).u32(off_k);
+            p.u32(off_v).u32(off_i).u32(0).u32(0);
+            core::launch(pipeline, bufs, p.data(), p.size(), grid);
         };
-        run_local(2, LB);
+
+        // `stages` consecutive strides (j, j / 2, ...) of merge size k in one
+        // dispatch: each thread runs them on 2^stages elements in registers.
+        auto run_global = [&](int64_t k, int64_t j, int stages)
+        {
+            const int M = 1 << stages;
+            std::ostringstream key;
+            key << "bitonic_global|" << wide << stages;
+            auto make = [&]()
+            {
+                std::ostringstream s;
+                s << "struct Params { R: u32, N: u32, k: u32, step: u32, row_stride: u32, per_row: u32, _p0: u32, _p1: u32, };\n"
+                  << "@group(0) @binding(0) var<storage, read_write> be: array<" << E << ">;\n"
+                  << "@group(0) @binding(1) var<uniform> P: Params;\n"
+                  << gt
+                  << "@compute @workgroup_size(" << kWG << ")\n"
+                     "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                     "    let t = gid.x + gid.y * P.row_stride;\n"
+                     "    if (t >= P.R * P.per_row) { return; }\n"
+                     "    let tt = t % P.per_row;\n"
+                  << "    let l = (tt / P.step) * P.step * " << M << "u + tt % P.step;\n"
+                     "    let base = (t / P.per_row) * P.N + l;\n"
+                     "    let up = (l & P.k) == 0u;\n";
+                for (int i = 0; i < M; ++i)
+                    s << "    var x" << i << " = be[base + " << i << "u * P.step];\n";
+                for (int d = M / 2; d > 0; d /= 2)
+                    for (int i = 0; i < M; ++i)
+                        if (!(i & d))
+                            s << "    { let a = x" << i << "; let b = x" << i + d << "; let sw = gt(a, b) == up; x" << i
+                              << " = select(a, b, sw); x" << i + d << " = select(b, a, sw); }\n";
+                for (int i = 0; i < M; ++i)
+                    s << "    be[base + " << i << "u * P.step] = x" << i << ";\n";
+                s << "}\n";
+                return s.str();
+            };
+            const auto &pipeline = core::get_pipeline(key.str(), make, "sort_global");
+            const uint32_t per_row = static_cast<uint32_t>(N / M);
+            const auto grid = core::grid_1d(static_cast<uint64_t>(R) * per_row, kWG);
+            core::Params p;
+            p.u32(static_cast<uint32_t>(R)).u32(static_cast<uint32_t>(N)).u32(static_cast<uint32_t>(k));
+            p.u32(static_cast<uint32_t>(j >> (stages - 1))).u32(grid.row_stride).u32(per_row).u32(0).u32(0);
+            core::launch(pipeline, {core::window_of(elems).binding}, p.data(), p.size(), grid);
+        };
+
+        run_local(2, LB, true, N == LB);
         for (int64_t k = 2 * LB; k <= N; k <<= 1)
         {
+            int left = 0;
             for (int64_t j = k / 2; j >= LB; j >>= 1)
+                ++left;
+            const int most = wide ? 3 : 4;
+            for (int64_t j = k / 2; left > 0;)
             {
-                core::Params p;
-                p.u32(static_cast<uint32_t>(R)).u32(static_cast<uint32_t>(N)).u32(static_cast<uint32_t>(n));
-                p.u32(static_cast<uint32_t>(k)).u32(static_cast<uint32_t>(j)).u32(grid.row_stride).u32(half).u32(0);
-                core::launch(pipeline, bufs, p.data(), p.size(), grid);
+                const int stages = (left + (left + most - 1) / most - 1) / ((left + most - 1) / most); // balanced
+                run_global(k, j, stages);
+                j >>= stages;
+                left -= stages;
             }
-            run_local(k, k);
+            run_local(k, k, false, k == N);
         }
-        keys.copy_(kp.narrow(1, 0, n));
-        indices.copy_(ip.narrow(1, 0, n));
     }
 
     void run_searchsorted(const at::Tensor &seq, const at::Tensor &values, const at::Tensor &out, bool right)

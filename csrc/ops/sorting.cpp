@@ -60,13 +60,21 @@ namespace torch_webgpu::ops
             dim = at::maybe_wrap_dim(dim, self.dim());
             Tensor moved = self.movedim(dim, -1);
             const int64_t n = moved.size(-1), R = moved.numel() / n;
-            Tensor keys = moved.reshape({R, n}).to(*key_dtype(self.scalar_type()), /*non_blocking=*/false, /*copy=*/true)
-                              .contiguous();
-            Tensor idx = at::empty({R, n}, keys.options().dtype(at::kInt));
-            kernels::run_sort_rows(keys, idx, descending);
+            Tensor keys = moved.reshape({R, n}).to(*key_dtype(self.scalar_type())).contiguous();
+            // Outputs are written directly when their layout allows it.
+            auto target = [&](const Tensor &out, at::ScalarType t)
+            {
+                Tensor m = out.movedim(dim, -1);
+                return m.scalar_type() == t && m.is_contiguous() && !m.is_alias_of(self) ? m.view({R, n})
+                                                                                         : at::empty({R, n}, keys.options().dtype(t));
+            };
+            Tensor v = target(values, keys.scalar_type()), i = target(indices, at::kLong);
+            kernels::run_sort_rows(keys, v, i, descending);
             auto shape = moved.sizes();
-            values.copy_(keys.view(shape).movedim(-1, dim));
-            indices.copy_(idx.view(shape).movedim(-1, dim));
+            if (!v.is_alias_of(values))
+                values.copy_(v.view(shape).movedim(-1, dim));
+            if (!i.is_alias_of(indices))
+                indices.copy_(i.view(shape).movedim(-1, dim));
         }
 
         std::tuple<Tensor, Tensor> sort_stable_fn(const Tensor &self, std::optional<bool> stable, int64_t dim, bool descending)
