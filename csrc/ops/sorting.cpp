@@ -563,7 +563,7 @@ namespace torch_webgpu::ops
         // ------------------------------------------------ small reductions
         bool equal_fn(const Tensor &self, const Tensor &other)
         {
-            if (!gpu_dtypes_ok({self, other}) || !is_webgpu(other))
+            if (!elementwise_dtypes_ok({self, other}) || !is_webgpu(other))
                 return WEBGPU_FALLBACK0(equal)(self, other);
             if (self.sizes() != other.sizes() || self.scalar_type() != other.scalar_type())
                 return false;
@@ -600,7 +600,7 @@ namespace torch_webgpu::ops
 
         Tensor count_nonzero_fn(const Tensor &self, at::IntArrayRef dims)
         {
-            if (!gpu_dtypes_ok({self}))
+            if (!elementwise_dtypes_ok({self}))
                 return WEBGPU_FALLBACK(count_nonzero, dim_IntList)(self, dims);
             return (self != 0).sum(dims);
         }

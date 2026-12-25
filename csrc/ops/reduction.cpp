@@ -277,7 +277,7 @@ namespace torch_webgpu::ops
 
         bool reduce_ok(std::initializer_list<std::reference_wrapper<const Tensor>> ts) { return gpu_dtypes_ok(ts); }
 
-        // Reductions with a complex64 variant (sum, mean, prod).
+        // Reductions and scans with a complex64 variant.
         bool reduce_ok_c(std::initializer_list<std::reference_wrapper<const Tensor>> ts) { return elementwise_dtypes_ok(ts); }
 
         // ------------------------------------------------------------- sum
@@ -483,7 +483,7 @@ namespace torch_webgpu::ops
     {                                                                                                        \
         Functional<at::meta::structured_##NAME##_dims> op;                                                   \
         op.meta(self, dim, keepdim);                                                                         \
-        if (!reduce_ok({self, op.outputs_[0]}))                                                              \
+        if (!reduce_ok_c({self, op.outputs_[0]}))                                                              \
             return WEBGPU_FALLBACK(NAME, dims)(self, dim, keepdim);                                          \
         kernels::run_reduce(self, dims_of(dim), op.outputs_[0], Tensor(), anyall_op(IS_ANY));                \
         return std::move(op.outputs_[0]);                                                                    \
@@ -492,7 +492,7 @@ namespace torch_webgpu::ops
     {                                                                                                        \
         Functional<at::meta::structured_##NAME##_dim> op;                                                    \
         op.meta(self, dim, keepdim);                                                                         \
-        if (!reduce_ok({self, op.outputs_[0]}))                                                              \
+        if (!reduce_ok_c({self, op.outputs_[0]}))                                                              \
             return WEBGPU_FALLBACK(NAME, dim)(self, dim, keepdim);                                           \
         int64_t d[1] = {dim};                                                                                \
         kernels::run_reduce(self, self.dim() == 0 ? at::IntArrayRef() : at::IntArrayRef(d), op.outputs_[0], \
@@ -503,7 +503,7 @@ namespace torch_webgpu::ops
     {                                                                                                        \
         Functional<at::meta::structured_##NAME> op;                                                          \
         op.meta(self);                                                                                       \
-        if (!reduce_ok({self, op.outputs_[0]}))                                                              \
+        if (!reduce_ok_c({self, op.outputs_[0]}))                                                              \
             return WEBGPU_FALLBACK0(NAME)(self);                                                             \
         kernels::run_reduce(self, {}, op.outputs_[0], Tensor(), anyall_op(IS_ANY));                          \
         return std::move(op.outputs_[0]);                                                                    \
@@ -533,8 +533,17 @@ namespace torch_webgpu::ops
             return correction.has_value() ? correction->toDouble() : 1.0;
         }
 
+        // The variance of a complex tensor is the sum of its parts'.
+        Tensor complex_var(const Tensor &self, at::OptionalIntArrayRef dim, const std::optional<Scalar> &correction, bool keepdim)
+        {
+            const Tensor x = self.resolve_conj();
+            return at::real(x).var(dim, correction, keepdim) + at::imag(x).var(dim, correction, keepdim);
+        }
+
         Tensor var_fn(const Tensor &self, at::OptionalIntArrayRef dim, const std::optional<Scalar> &correction, bool keepdim)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+                return complex_var(self, dim, correction, keepdim);
             if (!reduce_ok({self}) || !self.is_floating_point())
                 return WEBGPU_FALLBACK(var, correction)(self, dim, correction, keepdim);
             auto dims = dims_of(dim);
@@ -544,6 +553,8 @@ namespace torch_webgpu::ops
         }
         Tensor std_fn(const Tensor &self, at::OptionalIntArrayRef dim, const std::optional<Scalar> &correction, bool keepdim)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+                return complex_var(self, dim, correction, keepdim).sqrt();
             if (!reduce_ok({self}) || !self.is_floating_point())
                 return WEBGPU_FALLBACK(std, correction)(self, dim, correction, keepdim);
             auto dims = dims_of(dim);
@@ -554,6 +565,8 @@ namespace torch_webgpu::ops
         std::tuple<Tensor, Tensor> var_mean_fn(const Tensor &self, at::OptionalIntArrayRef dim,
                                                const std::optional<Scalar> &correction, bool keepdim)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+                return {complex_var(self, dim, correction, keepdim), self.mean(dim, keepdim)};
             if (!reduce_ok({self}) || !self.is_floating_point())
                 return WEBGPU_FALLBACK(var_mean, correction)(self, dim, correction, keepdim);
             auto dims = dims_of(dim);
@@ -565,6 +578,8 @@ namespace torch_webgpu::ops
         std::tuple<Tensor, Tensor> std_mean_fn(const Tensor &self, at::OptionalIntArrayRef dim,
                                                const std::optional<Scalar> &correction, bool keepdim)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+                return {complex_var(self, dim, correction, keepdim).sqrt(), self.mean(dim, keepdim)};
             if (!reduce_ok({self}) || !self.is_floating_point())
                 return WEBGPU_FALLBACK(std_mean, correction)(self, dim, correction, keepdim);
             auto dims = dims_of(dim);
@@ -1028,7 +1043,7 @@ namespace torch_webgpu::ops
     {                                                                                                     \
         Functional<at::meta::structured_##NAME> op;                                                       \
         op.meta(self, dim, dtype);                                                                        \
-        if (!reduce_ok({self, op.outputs_[0]}))                                                           \
+        if (!reduce_ok_c({self, op.outputs_[0]}))                                                           \
             return WEBGPU_FALLBACK0(NAME)(self, dim, dtype);                                              \
         scan_impl(self, dim, op.outputs_[0], MUL);                                                        \
         return std::move(op.outputs_[0]);                                                                 \
@@ -1037,7 +1052,7 @@ namespace torch_webgpu::ops
     {                                                                                                     \
         Out<at::meta::structured_##NAME> op(out);                                                         \
         op.meta(self, dim, dtype);                                                                        \
-        if (!reduce_ok({self, out}))                                                                      \
+        if (!reduce_ok_c({self, out}))                                                                      \
             return WEBGPU_FALLBACK(NAME, out)(self, dim, dtype, out);                                     \
         scan_impl(self, dim, op.maybe_get_output(0), MUL);                                                \
         op.finish();                                                                                      \
@@ -1047,7 +1062,7 @@ namespace torch_webgpu::ops
     {                                                                                                     \
         Inplace<at::meta::structured_##NAME> op(self);                                                    \
         op.meta(self, dim, dtype);                                                                        \
-        if (!reduce_ok({self}))                                                                           \
+        if (!reduce_ok_c({self}))                                                                           \
             return WEBGPU_FALLBACK0(NAME##_)(self, dim, dtype);                                           \
         /* in-place scans read and write the same row: go through a temporary */                         \
         Tensor tmp = at::empty_like(self);                                                                \

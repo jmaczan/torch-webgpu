@@ -153,6 +153,15 @@ namespace torch_webgpu::ops
             if (index.numel() == 0)
                 return;
             dim = at::maybe_wrap_dim(dim, std::max<int64_t>(dst.dim(), 1));
+            if (dst.is_complex() && mode == ScatterMode::Add) // adds real and imaginary parts
+            {
+                const Tensor i = dst.dim() ? index : index.reshape({-1}), s = src.dim() || !dst.dim() ? src : src.expand(i.sizes());
+                auto shape = i.sizes().vec();
+                shape.push_back(2);
+                scatter_impl(at::view_as_real(dst.dim() ? dst : dst.reshape({1})), dim, i.unsqueeze(-1).expand(shape),
+                             at::view_as_real((dst.dim() ? s : s.reshape({-1})).resolve_conj()), mode);
+                return;
+            }
             Tensor d = restride(dst, dim, index.sizes());
             Tensor s = src.dim() == 0 ? src.expand(index.sizes()) : src.as_strided(index.sizes(), src.strides(), src.storage_offset());
             auto iter = index_config().add_output(d).add_const_input(s).add_const_input(index).build();
@@ -176,8 +185,9 @@ namespace torch_webgpu::ops
         {
             if (mode == ScatterMode::Assign)
                 return wgsl::is_storage_dtype(self.scalar_type());
-            // int64 supports Add (carry-propagating atomics), not CAS-based ops.
-            if (self.scalar_type() == at::kLong)
+            // 64-bit types support Add (int64 with carry-propagating atomics,
+            // complex64 per part), not CAS-based ops.
+            if (self.scalar_type() == at::kLong || self.scalar_type() == at::kComplexFloat)
                 return mode == ScatterMode::Add;
             return wgsl::is_compute_dtype(self.scalar_type()) && self.element_size() <= 4;
         }
@@ -387,6 +397,11 @@ namespace torch_webgpu::ops
             if (self.numel() == 0)
                 return self;
             Tensor value = values.to(self.device(), self.scalar_type());
+            if (self.is_complex() && accumulate) // adds real and imaginary parts
+            {
+                Tensor parts = at::view_as_real(self);
+                return index_put_impl_fn(parts, indices, at::view_as_real(value.resolve_conj()), accumulate, unsafe), self;
+            }
             auto info = make_index_info(self, indices);
             auto config = index_config();
             config.add_output(info.src).add_const_input(value);
@@ -442,6 +457,12 @@ namespace torch_webgpu::ops
             if (index.numel() == 0)
                 return;
             dim = at::maybe_wrap_dim(dim, std::max<int64_t>(dst.dim(), 1));
+            if (dst.is_complex() && mode == ScatterMode::Add) // adds real and imaginary parts
+            {
+                const Tensor s = source.resolve_conj();
+                index_scatter_dim(at::view_as_real(dst.dim() ? dst : dst.reshape({1})), dim, index, at::view_as_real(dst.dim() ? s : s.reshape({1})), mode);
+                return;
+            }
             Tensor idx = index.reshape({-1});
             if (dst.dim() == 0)
             {
@@ -555,7 +576,7 @@ namespace torch_webgpu::ops
         Tensor &nonzero_out_fn(const Tensor &self, Tensor &out)
         {
             TORCH_CHECK(out.scalar_type() == at::kLong, "nonzero: Expected out tensor to have scalar type Long");
-            if (!gpu_dtypes_ok({self}))
+            if (!elementwise_dtypes_ok({self}))
                 return WEBGPU_FALLBACK(nonzero, out)(self, out);
             const int64_t nd = self.dim();
             Tensor m = self.scalar_type() == at::kBool ? self : (self != 0);
