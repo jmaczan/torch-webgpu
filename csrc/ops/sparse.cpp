@@ -716,6 +716,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             return csr_reduce(self, dims, keepdim, dtype, true);
         }
 
+        // v[e] += alpha * sum_k a[rows[e], k] * b[cols[e], k], in bounded pieces.
+        void add_entry_products(Tensor &v, const Tensor &rows, const Tensor &cols, const Tensor &a, const Tensor &b, const at::Scalar &alpha)
+        {
+            const int64_t nnz = v.size(0), width = std::max<int64_t>(a.size(1), 1);
+            const int64_t step = std::max<int64_t>(kMaxProductBytes / (2 * width * static_cast<int64_t>(a.element_size())), 1);
+            for (int64_t s = 0; s < nnz; s += step)
+            {
+                const int64_t n = std::min(step, nnz - s);
+                const Tensor products = a.index_select(0, rows.narrow(0, s, n)).mul_(b.index_select(0, cols.narrow(0, s, n)));
+                v.narrow(0, s, n).add_(products.sum(1), alpha);
+            }
+        }
+
         // beta * self + alpha * (a @ b) at the entries of self.
         Tensor sampled_addmm_fn(const Tensor &self, const Tensor &a, const Tensor &b, const at::Scalar &beta, const at::Scalar &alpha)
         {
@@ -728,20 +741,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         self.scalar_type(), ", ", a.scalar_type(), " and ", b.scalar_type());
             const Tensor crow = self.crow_indices(), col = self.col_indices(), idx = at::_convert_indices_from_csr_to_coo(crow, col), bt = b.t().contiguous();
             Tensor v = beta.equal(0) ? at::zeros_like(self.values()) : self.values() * beta;
-            const int64_t nnz = self._nnz(), width = std::max<int64_t>(a.size(1), 1);
-            const int64_t step = std::max<int64_t>(kMaxProductBytes / (2 * width * static_cast<int64_t>(a.element_size())), 1);
-            for (int64_t s = 0; s < nnz; s += step)
-            {
-                const int64_t n = std::min(step, nnz - s);
-                const Tensor products = a.index_select(0, idx[0].narrow(0, s, n)).mul_(bt.index_select(0, idx[1].narrow(0, s, n)));
-                v.narrow(0, s, n).add_(products.sum(1), alpha);
-            }
+            add_entry_products(v, idx[0], idx[1], a, bt, alpha);
             return at::_sparse_csr_tensor_unsafe(crow.clone(), col.clone(), v, self.sizes(), v.options().layout(at::kSparseCsr));
         }
         Tensor &sampled_addmm_out_fn(const Tensor &self, const Tensor &a, const Tensor &b, const at::Scalar &beta, const at::Scalar &alpha, Tensor &out)
         {
             replace_compressed(out, sampled_addmm_fn(self, a, b, beta, alpha));
             return out;
+        }
+
+        // ------------------------------------ torch.sparse.mm(a, b, reduce)
+        // out[r] = reduction over the entries e of row r of value[e] * b[col[e]];
+        // 0 for an empty row. For amax / amin also which entry was selected
+        // (their number where there is none), which the gradient needs. (The
+        // CPU's kernel returns that only for arguments that require grad,
+        // which a fallback below autograd can't know.)
+        std::tuple<Tensor, Tensor> mm_reduce_fn(const Tensor &self, const Tensor &other, std::string_view reduce)
+        {
+            TORCH_CHECK(self.layout() == at::kSparseCsr && self.dim() == 2 && self.dense_dim() == 0 && other.layout() == at::kStrided && other.dim() == 2,
+                        "torch.sparse.mm: a reduction needs a CSR matrix and a dense matrix");
+            TORCH_CHECK(self.size(1) == other.size(0), "torch.sparse.mm: factors ", self.sizes(), " and ", other.sizes(), " don't match");
+            TORCH_CHECK(self.scalar_type() == other.scalar_type(), "torch.sparse.mm: expected both factors to have the same dtype, got ",
+                        self.scalar_type(), " and ", other.scalar_type());
+            const bool mean = reduce == "mean", maximum = reduce == "amax";
+            TORCH_CHECK(mean || maximum || reduce == "sum" || reduce == "amin", "torch.sparse.mm: expected reduce to be sum, mean, amax or amin, got ", reduce);
+            const int64_t rows = self.size(0), nnz = self._nnz();
+            const Tensor crow = self.crow_indices(), col = self.col_indices();
+            Tensor out = at::zeros({rows, other.size(1)}, other.options()), arg = at::empty({0}, other.options().dtype(at::kLong));
+            if (mean || reduce == "sum")
+            {
+                compressed_mm(out, self, other, 1, 1);
+                if (mean)
+                    out.div_(crow.narrow(0, 1, rows).sub(crow.narrow(0, 0, rows)).clamp_min_(1).unsqueeze(1));
+                return {out, arg};
+            }
+            arg = at::full(out.sizes(), nnz, arg.options());
+            if (nnz == 0 || out.numel() == 0)
+                return {out, arg};
+            const Tensor row = at::_convert_indices_from_csr_to_coo(crow, col)[0];
+            const Tensor products = other.index_select(0, col).mul_(self.values().unsqueeze(1));
+            const Tensor to = row.unsqueeze(1).expand_as(products);
+            out.scatter_reduce_(0, to, products, reduce, /*include_self=*/false);
+            const Tensor selected = products.eq(out.index_select(0, row)).logical_or_(products.isnan());
+            const Tensor entry = at::arange(nnz, arg.options()).unsqueeze(1);
+            arg.scatter_reduce_(0, to, at::where(selected, entry, at::scalar_tensor(nnz, arg.options())), "amin");
+            return {out, arg};
+        }
+        std::tuple<Tensor, Tensor> mm_reduce_backward_fn(const Tensor &self, const Tensor &grad, const Tensor &other, std::string_view reduce,
+                                                         const Tensor &arg, std::array<bool, 2> mask)
+        {
+            const int64_t rows = self.size(0), nnz = self._nnz();
+            const Tensor crow = self.crow_indices(), col = self.col_indices(), values = self.values();
+            Tensor gv = mask[0] ? at::zeros_like(values) : Tensor(), go = mask[1] ? at::zeros(other.sizes(), other.options()) : Tensor();
+            if (nnz > 0 && grad.numel() > 0 && (reduce == "sum" || reduce == "mean"))
+            {
+                const Tensor row = at::_convert_indices_from_csr_to_coo(crow, col)[0];
+                const Tensor g = reduce == "sum" ? grad : grad / crow.narrow(0, 1, rows).sub(crow.narrow(0, 0, rows)).clamp_min_(1).unsqueeze(1);
+                if (mask[0])
+                    add_entry_products(gv, row, col, g, other, 1);
+                if (mask[1])
+                    add_product(go, col, row, values, g, 1);
+            }
+            else if (nnz > 0 && grad.numel() > 0)
+            {
+                TORCH_CHECK(arg.sizes().equals(grad.sizes()), "_sparse_mm_reduce_impl_backward: expected the selected entries of ", reduce);
+                const Tensor entry = arg.clamp_max(nnz - 1), flat = entry.reshape({-1}), from = col.index_select(0, flat).view_as(entry).to(at::kLong);
+                const Tensor g = grad.masked_fill(arg.eq(nnz), 0);
+                if (mask[0])
+                    gv.index_add_(0, flat, (g * other.gather(0, from)).reshape({-1}));
+                if (mask[1])
+                    go.scatter_add_(0, from, g * values.index_select(0, flat).view_as(entry));
+            }
+            if (mask[0])
+                gv = at::_sparse_csr_tensor_unsafe(crow.clone(), col.clone(), gv, self.sizes(), gv.options().layout(at::kSparseCsr));
+            return {gv, go};
         }
 
         Tensor flatten_indices_kernel(const Tensor &indices, at::IntArrayRef size) { return flat_indices(indices, size); }
@@ -785,6 +858,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         m.impl("addmv.out", TORCH_FN(csr_addmv_out_fn));
         m.impl("_sparse_csr_sum.dim_dtype", TORCH_FN(csr_sum_fn));
         m.impl("_sparse_csr_prod.dim_dtype", TORCH_FN(csr_prod_fn));
+        m.impl("_sparse_mm_reduce_impl", TORCH_FN(mm_reduce_fn));
+        m.impl("_sparse_mm_reduce_impl_backward", TORCH_FN(mm_reduce_backward_fn));
         m.impl("sparse_sampled_addmm", TORCH_FN(sampled_addmm_fn));
         m.impl("sparse_sampled_addmm.out", TORCH_FN(sampled_addmm_out_fn));
         m.impl("is_pinned", TORCH_FN(not_pinned));

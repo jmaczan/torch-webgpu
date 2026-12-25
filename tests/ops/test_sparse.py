@@ -52,6 +52,17 @@ def grad(d, f, *xs):
     return [x.grad for x in xs]
 
 
+def mm_reduce(d, reduce):
+    """Result and gradients, with an empty row, by torch.sparse.mm(a, b, reduce)."""
+    a = X.clone()
+    a[1] = 0
+    a = a.to(d).to_sparse_csr().requires_grad_()
+    b = M.to(d).requires_grad_()
+    out = torch.sparse.mm(a, b, reduce)
+    (out * torch.arange(15.0, device=d).view(3, 5)).sum().backward()
+    return [out, a.grad, b.grad]
+
+
 def inpl(a, f):
     f(a)
     return a
@@ -176,6 +187,7 @@ CASES = {
     "csr_prod0": lambda d: torch.ops.aten._sparse_csr_prod(csr(d),[0],True),
     "csr_prod": lambda d: torch.ops.aten._sparse_csr_prod(csr(d),[1],True),
     "csr_sampled": lambda d: torch.sparse.sampled_addmm(csr(d),M[:3].to(d),torch.ones(5,4,device=d),beta=.5,alpha=2),
+    **{f"csr_reduce_{r}": lambda d, r=r: mm_reduce(d, r) for r in ("sum", "mean", "amax", "amin")},
     "coo_mm_csr": lambda d: sp(d)@M.to(d).to_sparse(),
 }
 
