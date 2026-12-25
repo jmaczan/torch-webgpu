@@ -15,6 +15,17 @@ RANDOM = {"nn.RReLU", "nn.Dropout", "nn.Dropout1d", "nn.Dropout2d", "nn.Dropout3
           "nn.FractionalMaxPool2d", "nn.FractionalMaxPool3d"}
 
 
+class NormalizedCTC(torch.nn.Module):
+    """The CPU's CTC gradient is only right behind a log_softmax."""
+
+    def __init__(self, loss):
+        super().__init__()
+        self.loss = loss
+
+    def forward(self, x, *args):
+        return self.loss(x.log_softmax(-1), *args)
+
+
 def tensors(x):
     if isinstance(x, torch.Tensor):
         return [x]
@@ -63,6 +74,8 @@ def test_module(info, training):
         torch.manual_seed(k)
         m = info.module_cls(*mi.constructor_input.args, **mi.constructor_input.kwargs)
         m = m.float().train(training)
+        if info.name == "nn.CTCLoss":
+            m = NormalizedCTC(m)
         d = move(m, D).train(training)
         args, kwargs = mi.forward_input.args, mi.forward_input.kwargs
         if "Lazy" in info.name:

@@ -69,9 +69,10 @@ namespace torch_webgpu::core
                           "advanced indexing or embedding). The error is reported asynchronously at the next "
                           "synchronization point, so the failing op ran before this call.");
         TORCH_CHECK(!(flag & kErrorInvalidDistribution),
-                    "torch_webgpu: invalid multinomial distribution (probabilities must be finite, non-negative and "
-                    "not all zero; without replacement, enough of them must be non-zero). Reported asynchronously "
-                    "at the next synchronization point.");
+                    "torch_webgpu: invalid distribution parameters in random sampling (multinomial probabilities "
+                    "must be finite, non-negative and not all zero, and without replacement enough of them must be "
+                    "non-zero; normal's std must be non-negative). Reported asynchronously at the next "
+                    "synchronization point.");
         TORCH_CHECK(!(flag & kErrorDeviceAssert),
                     "torch_webgpu: device-side assertion failed in a compiled kernel (e.g. a class index out of "
                     "range in one_hot). Reported asynchronously at the next synchronization point.");

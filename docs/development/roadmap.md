@@ -29,6 +29,13 @@ Phases: (1) completeness and correctness, (2) per-op performance,
   decode attention.
 - Tests: OpInfo eager / gradients / compiled, compiler fuzzer, targeted op
   suites, runtime, e2e models, C++ gtests; GPU profiler; `benchmarks/suite.py`.
+- Models: `scripts/model_survey.py` builds a tiny random version of every
+  transformers architecture and compares outputs and gradients with the CPU,
+  eager and compiled. All of the ~320 that run on the CPU with a shrunken
+  config match (Dec 2026); the rest need inputs or packages the script does
+  not provide. Every `torch.nn` module is checked the same way.
+- Recurrent cells (LSTM, GRU), CTC loss, gamma / Dirichlet / Poisson
+  sampling and matrix_exp are native.
 - CI: `tests.yml` runs PyTorch 2.16 (Vulkan, OpenGL ES) and 2.15 (Vulkan) on
   software GPUs; `build-wheels.yml` builds Python 3.11-3.14 wheels for one
   pinned PyTorch version (`TORCH_VERSION` there; a wheel only works with the
@@ -71,13 +78,16 @@ Phases: (1) completeness and correctness, (2) per-op performance,
    (`TORCH_WEBGPU_MIN_BATCH`), which cut synced-step latency ~10%.
 5. **Eager completeness gaps** (currently CPU fallback): eigh, SVD (one-
    sided Jacobi with a dispatch per round was tried: 3-10x slower than via
-   the CPU for single matrices), eig, lstsq, LDL, matrix_exp; complex linalg, cumsum / cumprod and
-   scatter; ctc_loss, segment_reduce, gamma / poisson / binomial sampling,
-   quantization, sparse. `python scripts/op_coverage.py --missing` lists all.
+   the CPU for single matrices), eig, lstsq, LDL; complex linalg, cumsum / cumprod and
+   scatter; segment_reduce, binomial sampling, quantization, sparse. `python scripts/op_coverage.py --missing` lists all.
    LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the
    CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel
    shader is ~2/3 of it: one workgroup, so a wider split needs
    communication-avoiding pivoting.
+   Recurrent networks run one step at a time: a two-layer LSTM over 64 steps
+   takes ~2100 dispatches per training step (53 ms against 35 ms on the CPU,
+   shared GPU). A whole-sequence kernel with one weight-gradient product per
+   layer would remove most of them.
 6. **Robustness**: a one-off hang seen once in the compiler tests; recheck
    the Dawn lazy-clear race workaround when upgrading Dawn. (The segfault at
    process exit was the NVIDIA driver's background shader compiler racing

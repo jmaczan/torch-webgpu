@@ -31,6 +31,11 @@ TOLERANCES = {
     torch.float64: (1e-7, 1e-7),
 }
 
+# matrix_exp: entries that cancel in a matrix of large ones carry the large
+# ones' rounding error, on the CPU too (relative to the matrix norm, webgpu is
+# as close to float64 as the CPU's float32: tests/ops/test_sampling.py).
+TOLERANCE_OVERRIDES = {("matrix_exp", torch.float32): (1e-3, 1e-2)}
+
 
 def to_device(x, device):
     if isinstance(x, torch.Tensor):
@@ -183,7 +188,7 @@ def run_op(op, dtype, max_samples=None):
         return "skip", "not reproducible on another device"
     if dtype not in op.supported_dtypes("cpu"):
         return "skip", "dtype unsupported on cpu"
-    atol, rtol = TOLERANCES.get(dtype, (0, 0))
+    atol, rtol = TOLERANCE_OVERRIDES.get((op.name, dtype), TOLERANCES.get(dtype, (0, 0)))
     try:
         samples = list(op.sample_inputs("cpu", dtype, requires_grad=False))
     except Exception as e:  # noqa: BLE001
@@ -227,7 +232,7 @@ def run_op_compiled(op, dtype, max_samples=None):
         return "skip", "not reproducible on another device"
     if dtype not in op.supported_dtypes("cpu"):
         return "skip", "dtype unsupported on cpu"
-    atol, rtol = TOLERANCES.get(dtype, (0, 0))
+    atol, rtol = TOLERANCE_OVERRIDES.get((op.name, dtype), TOLERANCES.get(dtype, (0, 0)))
     try:
         samples = list(op.sample_inputs("cpu", dtype, requires_grad=False))
     except Exception as e:  # noqa: BLE001
@@ -310,6 +315,10 @@ def run_op_grad(op, dtype=torch.float32, max_samples=None):
     """Compares input gradients of a random weighting of the outputs."""
     if not op.supports_autograd or nondeterministic(op) or harness_limited(op):
         return "skip", "no autograd / nondeterministic"
+    if op.name == "nn.functional.ctc_loss":
+        # The CPU adds softmax(input) to the gradient, which cancels behind
+        # log_softmax; ours is the derivative (tests/ops/test_ctc.py).
+        return "skip", "the CPU's gradient assumes a log_softmax"
     if dtype not in op.supported_backward_dtypes("cpu"):
         return "skip", "dtype has no backward on cpu"
     try:

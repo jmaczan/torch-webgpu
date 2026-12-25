@@ -21,6 +21,14 @@ def test_matmul_over_an_empty_dimension():
     assert (a[6:] @ b).shape == (0, 3)
 
 
+def test_matmul_into_another_slice():
+    b = torch.randn(4, 3, 5, 5)
+    d = b.to(D)
+    torch.matmul(d[0], d[1], out=d[2])
+    torch.testing.assert_close(d[2].cpu(), b[0] @ b[1])
+    assert torch.equal(d[3].cpu(), b[3]) and torch.equal(d[0].cpu(), b[0])
+
+
 def test_copy_within_one_buffer():
     x = torch.arange(40.0)
     d = x.to(D)

@@ -1,5 +1,6 @@
 // Random sampling: uniform_, normal_, bernoulli_, random_, exponential_,
-// geometric_, log_normal_, cauchy_, native_dropout.
+// geometric_, log_normal_, cauchy_, normal(mean, std), gamma, Dirichlet,
+// Poisson, multinomial, randperm, rrelu, native_dropout.
 //
 // Values come from a counter-based Philox4x32-10 generator evaluated in the
 // kernel (like CUDA): key = generator seed, counter = (element/4, kernel
@@ -9,6 +10,10 @@
 #include <ATen/ATen.h>
 #include <ATen/TensorIterator.h>
 #include <torch/library.h>
+
+#include <cmath>
+#include <functional>
+#include <limits>
 
 #include "core/binding_set.h"
 #include "core/generator.h"
@@ -76,7 +81,7 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
         // scalars) over self in place, then advances the generator.
         void rng_fill(Tensor &self, const std::optional<at::Generator> &gen, const char *name, const std::string &code_f,
                       const std::string &code_i, std::vector<std::pair<Scalar, CT>> extra_scalars, CT out_ct,
-                      const Tensor &input = Tensor())
+                      const Tensor &input = Tensor(), const std::string *helpers = nullptr)
         {
             if (self.numel() == 0)
                 return;
@@ -100,7 +105,7 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
             op.out_ct = out_ct;
             op.code = out_ct == CT::F32 ? code_f : code_i;
             op.math = true;
-            op.static_helpers = &philox_wgsl();
+            op.static_helpers = helpers ? helpers : &philox_wgsl();
             auto word = [](uint64_t v, int hi)
             { return Scalar(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(hi ? v >> 32 : v)))); };
             op.scalars = {{word(seed, 0), CT::I32}, {word(seed, 1), CT::I32}, {word(offset, 0), CT::I32}, {word(offset, 1), CT::I32}};
@@ -289,11 +294,208 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
         {
             return grad * mask * scale;
         }
-#undef RNG_ARGS
-    }
 
-    namespace
-    {
+        // ------------------------------------------ gamma, Poisson
+        // Rejection samplers: attempt k of element idx draws from its own
+        // Philox block (idx, 16 + k).
+        const std::string &rejection_wgsl()
+        {
+            static const std::string s = philox_wgsl() + R"(
+struct Rng { idx: u32, k: u32, seed: vec2<u32>, off: vec2<u32>, };
+fn rng_next(r: ptr<function, Rng>) -> vec4<u32> {
+    let w = philox(vec4<u32>((*r).idx, 16u + (*r).k, (*r).off), (*r).seed);
+    (*r).k += 1u;
+    return w;
+}
+// Marsaglia and Tsang
+fn std_gamma(a0: f32, idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 {
+    if (!(a0 > 0.0)) { return select(nan_f(), 0.0, a0 == 0.0); }
+    var r = Rng(idx, 0u, vec2<u32>(seed_lo, seed_hi), vec2<u32>(off_lo, off_hi));
+    var a = a0;
+    var log_scale = 0.0;
+    if (a < 1.0) {
+        log_scale = log(u01_open0(rng_next(&r).x)) / a;
+        a += 1.0;
+    }
+    let d = a - 1.0 / 3.0;
+    let c = 1.0 / sqrt(9.0 * d);
+    var v = 1.0;
+    for (var i = 0u; i < 64u; i++) {
+        let w = rng_next(&r);
+        let x = sqrt(-2.0 * log(u01_open0(w.x))) * cos(6.283185307179586 * u01(w.y));
+        let y = 1.0 + c * x;
+        if (y <= 0.0) { continue; }
+        v = y * y * y;
+        let u = u01_open0(w.z);
+        let xx = x * x;
+        if (u < 1.0 - 0.0331 * xx * xx || log(u) < 0.5 * xx + d * (1.0 - v + log(v))) { break; }
+    }
+    return max(d * v * exp(log_scale), 1.17549435e-38);
+}
+// log of the Poisson probability of k (Stirling, without cancellation)
+fn poisson_logp(k: f32, lam: f32) -> f32 {
+    if (k < 1.0) { return -lam; }
+    let e = (k - lam) / lam;
+    var h = (1.0 + e) * log(1.0 + e) - e;
+    if (abs(e) < 0.1) { h = e * e * (0.5 + e * (-1.0 / 6.0 + e * (1.0 / 12.0 + e * (-0.05 + e / 30.0)))); }
+    return -lam * h - 0.5 * log(6.283185307179586 * k) - 1.0 / (12.0 * k);
+}
+fn poisson(lam: f32, idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 {
+    if (!(lam > 0.0)) { return select(nan_f(), 0.0, lam == 0.0); }
+    var r = Rng(idx, 0u, vec2<u32>(seed_lo, seed_hi), vec2<u32>(off_lo, off_hi));
+    if (lam < 10.0) {
+        // Counts arrivals (Knuth).
+        let stop = exp(-lam);
+        var p = 1.0;
+        var k = 0.0;
+        for (var i = 0u; i < 32u; i++) {
+            let w = rng_next(&r);
+            for (var j = 0u; j < 4u; j++) {
+                p *= u01_open0(w[j]);
+                if (p <= stop) { return k; }
+                k += 1.0;
+            }
+        }
+        return k;
+    }
+    // Hormann's transformed rejection (PTRS)
+    let b = 0.931 + 2.53 * sqrt(lam);
+    let a = -0.059 + 0.02483 * b;
+    let ia = 1.1239 + 1.1328 / (b - 3.4);
+    let vr = 0.9277 - 3.6224 / (b - 2.0);
+    for (var i = 0u; i < 64u; i++) {
+        let w = rng_next(&r);
+        let u = u01(w.x) - 0.5;
+        let v = u01_open0(w.y);
+        let us = 0.5 - abs(u);
+        let k = floor((2.0 * a / max(us, 1e-9) + b) * u + lam + 0.43);
+        if (us >= 0.07 && v <= vr) { return k; }
+        if (k < 0.0 || (us < 0.013 && v > us)) { continue; }
+        if (log(v * ia / (a / (us * us) + b)) <= poisson_logp(k, lam)) { return k; }
+    }
+    return floor(lam);
+}
+)";
+            return s;
+        }
+
+        Tensor sample_from(const Tensor &param, const std::optional<at::Generator> &gen, const char *name, const char *code)
+        {
+            Tensor out = at::empty(param.sizes(), param.options().dtype(at::kFloat));
+            rng_fill(out, gen, name, code, "", {}, CT::F32, param.to(at::kFloat), &rejection_wgsl());
+            return out.to(param.scalar_type());
+        }
+        Tensor standard_gamma_fn(const Tensor &self, std::optional<at::Generator> gen)
+        {
+            if (!gpu_dtypes_ok({self}))
+                return WEBGPU_FALLBACK0(_standard_gamma)(self, gen);
+            return sample_from(self, gen, "standard_gamma", "std_gamma(x0, " RNG_ARGS ")");
+        }
+        Tensor poisson_fn(const Tensor &self, std::optional<at::Generator> gen)
+        {
+            if (!gpu_dtypes_ok({self}))
+                return WEBGPU_FALLBACK0(poisson)(self, gen);
+            return sample_from(self, gen, "poisson", "poisson(x0, " RNG_ARGS ")");
+        }
+        Tensor sample_dirichlet_fn(const Tensor &self, std::optional<at::Generator> gen)
+        {
+            if (!gpu_dtypes_ok({self}))
+                return WEBGPU_FALLBACK0(_sample_dirichlet)(self, gen);
+            Tensor g = standard_gamma_fn(self, gen);
+            return g / g.sum(-1, /*keepdim=*/true);
+        }
+
+        // ------------------------------------------ normal(mean, std)
+        void device_assert_not(const Tensor &cond, uint32_t code);
+
+        // out = mean + std * N(0, 1), shapes broadcast
+        Tensor &normal_into(Tensor &out, at::IntArrayRef size, const std::function<Tensor(Tensor &)> &scale, std::optional<at::Generator> gen)
+        {
+            at::native::resize_output(out, size);
+            Tensor z = at::empty(size, out.options());
+            normal_fn(z, 0.0, 1.0, gen);
+            return out.copy_(scale(z));
+        }
+        void check_std(const Tensor &std)
+        {
+            TORCH_CHECK(!std.is_complex(), "normal expects standard deviation to be non-complex");
+            // Reported at the next synchronization, like multinomial's checks.
+            if (std.numel() > 0 && wgsl::is_compute_dtype(std.scalar_type()))
+                device_assert_not((std < 0).any(), core::kErrorInvalidDistribution);
+        }
+        Tensor &normal_tf_out(const Tensor &mean, double std, std::optional<at::Generator> gen, Tensor &out)
+        {
+            TORCH_CHECK(std >= 0.0, "normal expects std >= 0.0, but found std ", std);
+            return normal_into(out, mean.sizes(), [&](Tensor &z)
+                               { return z.mul_(std).add_(mean); }, gen);
+        }
+        Tensor &normal_ft_out(double mean, const Tensor &std, std::optional<at::Generator> gen, Tensor &out)
+        {
+            check_std(std);
+            return normal_into(out, std.sizes(), [&](Tensor &z)
+                               { return z.mul_(std).add_(mean); }, gen);
+        }
+        Tensor &normal_tt_out(const Tensor &mean, const Tensor &std, std::optional<at::Generator> gen, Tensor &out)
+        {
+            check_std(std);
+            return normal_into(out, at::infer_size(mean.sizes(), std.sizes()), [&](Tensor &z)
+                               { return z.mul_(std).add_(mean); }, gen);
+        }
+        Tensor normal_tf_fn(const Tensor &mean, double std, std::optional<at::Generator> gen)
+        {
+            Tensor out = at::empty({0}, mean.options());
+            return normal_tf_out(mean, std, gen, out);
+        }
+        Tensor normal_ft_fn(double mean, const Tensor &std, std::optional<at::Generator> gen)
+        {
+            Tensor out = at::empty({0}, std.options());
+            return normal_ft_out(mean, std, gen, out);
+        }
+        Tensor normal_tt_fn(const Tensor &mean, const Tensor &std, std::optional<at::Generator> gen)
+        {
+            Tensor out = at::empty({0}, mean.options());
+            return normal_tt_out(mean, std, gen, out);
+        }
+
+        // ------------------------------------------ randperm, rrelu
+        // The order of random 32-bit keys.
+        Tensor &randperm_out_fn(int64_t n, std::optional<at::Generator> gen, Tensor &out)
+        {
+            TORCH_CHECK(n >= 0, "n must be non-negative, got", n);
+            at::native::resize_output(out, {n});
+            if (n == 0)
+                return out;
+            Tensor keys = at::empty({n}, out.options().dtype(at::kInt));
+            random_from_fn(keys, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max(), gen);
+            return out.copy_(keys.argsort());
+        }
+
+        Tensor &rrelu_out_fn(const Tensor &self, Tensor &noise, const Scalar &lower, const Scalar &upper, bool training,
+                             std::optional<at::Generator> gen, Tensor &out)
+        {
+            TORCH_CHECK(self.sym_sizes() == noise.sym_sizes(), "noise tensor shape must match self tensor shape. Got self.shape = ",
+                        self.sym_sizes(), " noise.shape = ", noise.sym_sizes());
+            if (!training)
+                return at::leaky_relu_out(out, self, (lower.toDouble() + upper.toDouble()) / 2);
+            uniform_fn(noise, lower.toDouble(), upper.toDouble(), gen);
+            Tensor positive = self > 0;
+            noise.masked_fill_(positive, 1);
+            at::native::resize_output(out, self.sizes());
+            return out.copy_(self * noise);
+        }
+        Tensor rrelu_fn(const Tensor &self, Tensor &noise, const Scalar &lower, const Scalar &upper, bool training,
+                        std::optional<at::Generator> gen)
+        {
+            Tensor out = at::empty({0}, self.options());
+            return rrelu_out_fn(self, noise, lower, upper, training, gen, out);
+        }
+        Tensor &rrelu_inplace_fn(Tensor &self, Tensor &noise, const Scalar &lower, const Scalar &upper, bool training,
+                                 std::optional<at::Generator> gen)
+        {
+            return rrelu_out_fn(self, noise, lower, upper, training, gen, self);
+        }
+#undef RNG_ARGS
+
         // Raises error bit `code` on the device (reported at the next sync)
         // when the 0-dim bool tensor `cond` is true: CUDA-style async check.
         void device_assert_not(const Tensor &cond, uint32_t code)
@@ -375,6 +577,19 @@ fn main() {
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
     {
         m.impl("multinomial", TORCH_FN(multinomial_fn));
+        m.impl("_standard_gamma", TORCH_FN(standard_gamma_fn));
+        m.impl("_sample_dirichlet", TORCH_FN(sample_dirichlet_fn));
+        m.impl("poisson", TORCH_FN(poisson_fn));
+        m.impl("normal.Tensor_float", TORCH_FN(normal_tf_fn));
+        m.impl("normal.float_Tensor", TORCH_FN(normal_ft_fn));
+        m.impl("normal.Tensor_Tensor", TORCH_FN(normal_tt_fn));
+        m.impl("normal.Tensor_float_out", TORCH_FN(normal_tf_out));
+        m.impl("normal.float_Tensor_out", TORCH_FN(normal_ft_out));
+        m.impl("normal.Tensor_Tensor_out", TORCH_FN(normal_tt_out));
+        m.impl("randperm.generator_out", TORCH_FN(randperm_out_fn));
+        m.impl("rrelu_with_noise", TORCH_FN(rrelu_fn));
+        m.impl("rrelu_with_noise_", TORCH_FN(rrelu_inplace_fn));
+        m.impl("rrelu_with_noise.out", TORCH_FN(rrelu_out_fn));
         m.impl("multinomial.out", TORCH_FN(multinomial_out_fn));
         m.impl("uniform_", TORCH_FN(uniform_fn));
         m.impl("normal_", TORCH_FN(normal_fn));

@@ -57,6 +57,7 @@ python tests/opinfo/opinfo_runner.py --grad             # gradients
 python tests/opinfo/opinfo_runner.py --compiled         # through torch.compile
 python tests/opinfo/opinfo_runner.py --filter '^nn\.functional\.'
 python scripts/op_coverage.py --missing                 # aten ops without a webgpu kernel
+python scripts/model_survey.py --compile bert llama     # tiny random models vs CPU (no names: all; --shard 0/6 to split)
 ```
 
 ## Performance

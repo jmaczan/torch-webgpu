@@ -56,7 +56,7 @@ def test_deterministic_with_seed_and_generator():
 
 @pytest.mark.parametrize("bad", [[0.0, 0.0], [0.5, -0.1], [float("nan"), 1.0], [float("inf"), 1.0]])
 def test_invalid_distribution_raises(bad):
-    with pytest.raises(RuntimeError, match="invalid multinomial distribution"):
+    with pytest.raises(RuntimeError, match="invalid distribution parameters"):
         torch.multinomial(torch.tensor(bad, device=D), 1).cpu()
     assert torch.ones(3, device=D).sum().item() == 3  # device still usable
 
@@ -64,5 +64,5 @@ def test_invalid_distribution_raises(bad):
 def test_argument_checks():
     with pytest.raises(RuntimeError):
         torch.multinomial(torch.tensor([0.5, 0.5], device=D), 3)  # too many without replacement
-    with pytest.raises(RuntimeError, match="invalid multinomial"):
+    with pytest.raises(RuntimeError, match="invalid distribution parameters"):
         torch.multinomial(torch.tensor([0.5, 0.0, 0.5], device=D), 3).cpu()

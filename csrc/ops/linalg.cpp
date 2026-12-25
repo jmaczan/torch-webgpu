@@ -35,10 +35,12 @@ namespace torch_webgpu::ops
             return true;
         }
 
+        // Even disjoint slices of one buffer count: a buffer can't be bound
+        // for reading and writing at once.
         bool overlaps(const Tensor &out, std::initializer_list<std::reference_wrapper<const Tensor>> ins)
         {
             for (const Tensor &t : ins)
-                if (t.defined() && t.numel() > 0 && out.numel() > 0 && at::get_overlap_status(out, t) != at::MemOverlapStatus::No)
+                if (t.defined() && t.numel() > 0 && out.numel() > 0 && out.is_alias_of(t))
                     return true;
             return false;
         }
