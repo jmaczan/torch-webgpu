@@ -15,10 +15,10 @@ pytestmark = pytest.mark.no_fallback
 KINDS = [nn.LSTM, nn.GRU, nn.RNN]
 
 
-@pytest.fixture(params=["sequence", "steps"])
+@pytest.fixture(params=["sequence", "steps", "matmul"])
 def path(request, monkeypatch):
     """"sequence" is the default for hidden sizes up to 128."""
-    monkeypatch.setenv("TORCH_WEBGPU_RNN", "steps" if request.param == "steps" else "")
+    monkeypatch.setenv("TORCH_WEBGPU_RNN", request.param if request.param != "sequence" else "")
     return request.param
 
 
@@ -83,7 +83,7 @@ def compare(m, x, hx=None, tol=2e-5, rtol=2e-4, expect=None, **kw):
 
 
 def names(path):
-    n = {"sequence": "rnn_sequence", "steps": "rnn_step"}[path]
+    n = "rnn_sequence" if path == "sequence" else "rnn_step"
     return {n, n + "_backward"}
 
 

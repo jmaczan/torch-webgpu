@@ -8,7 +8,8 @@
 //     time step, split over many workgroups) and "sequence" (one workgroup
 //     per batch element walks through all steps, keeping the hidden state in
 //     workgroup memory: no dispatch per step, but only one GPU core per
-//     sequence, so for small hidden sizes);
+//     sequence, so for small hidden sizes). Very large steps take the
+//     product out again, into the general GEMM;
 //   - backward runs the recurrence for the gradients of the gates' inputs;
 //     every weight gradient is then one matrix product over the sequence.
 // Dropout and the stacking of layers are ordinary differentiable ops around
@@ -62,19 +63,20 @@ namespace torch_webgpu::ops
         constexpr auto kAutocast = c10::DispatchKey::AutocastPrivateUse1;
         std::string str(int64_t v) { return std::to_string(v); }
 
-        // TORCH_WEBGPU_RNN=composite|steps overrides the choice (tests, benchmarks).
+        // TORCH_WEBGPU_RNN=composite|steps|matmul overrides the choice (tests, benchmarks).
         enum class Path
         {
             Auto,
             Composite,
-            Steps
+            Steps,
+            Matmul
         };
         Path forced_path()
         {
             const char *e = std::getenv("TORCH_WEBGPU_RNN");
             if (!e)
                 return Path::Auto;
-            return !std::strcmp(e, "composite") ? Path::Composite : !std::strcmp(e, "steps") ? Path::Steps : Path::Auto;
+            return !std::strcmp(e, "composite") ? Path::Composite : !std::strcmp(e, "steps") ? Path::Steps : !std::strcmp(e, "matmul") ? Path::Matmul : Path::Auto;
         }
         // Up to here one 256-wide workgroup has two lanes per unit and walks
         // the sequence 2-5x faster than one dispatch per step; beyond, it is
@@ -82,7 +84,14 @@ namespace torch_webgpu::ops
         constexpr int64_t kMaxSequenceHidden = 128;
         bool use_sequence(int64_t H)
         {
-            return H <= kMaxSequenceHidden && forced_path() != Path::Steps;
+            return H <= kMaxSequenceHidden && forced_path() == Path::Auto;
+        }
+        // Large steps: the general GEMM's tiling beats folding the product
+        // into the gates' shader.
+        bool use_matmul(int64_t H, int64_t B)
+        {
+            const Path p = forced_path();
+            return p == Path::Matmul || (p == Path::Auto && H * H * B >= (int64_t(1) << 27));
         }
 
         // Where the rows of each time step are.
@@ -317,12 +326,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         // [2, groups, H, R(, 4)], its halves alternately read and written.
         // args: row offset, rows of this step, N, half to read, groups, rows
         // of the step before (in processing order).
+        // With `w`, the product is a separate GEMM into the operand pr (R is
+        // 1): of v, or backward of the stored gate gradients `grads`.
         void run_steps(const Cell &cell, const Steps &st, bool backward, bool down, int64_t R, const std::vector<kernels::Operand> &ops,
-                       const std::string &flags, const std::string &body)
+                       const std::string &flags, const std::string &body, const Tensor &w = {}, const Tensor &v = {}, const Tensor &grads = {}, const Tensor &pr = {})
         {
             const int64_t H = cell.H, S = 128, groups = (st.B + R - 1) / R;
             int64_t lanes = 1;
-            while (H * groups * lanes * 2 <= 32768 && lanes * 2 <= 32 && H / (lanes * 2) >= 8)
+            while (!w.defined() && (H * groups * lanes * 2 <= 32768 || lanes < 4) && lanes * 2 <= 32 && H / (lanes * 2) >= 8)
                 lanes *= 2;
             const int64_t units = S / lanes, unit_groups = (H + units - 1) / units, KL = (H + lanes - 1) / lanes;
             const bool carry = backward ? cell.has_carry() : cell.has_state();
@@ -339,7 +350,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 {
                     const std::string q = str(r), at = "(g * H + k) * " + str(R) + "u + " + q + "u", part = "part[lid" + (R > 1 ? " * R + " + q + "u" : "");
                     const std::string lane_of = R == 1 ? "" : std::string(".") + "xyzw"[r];
-                    init += "    var acc" + q + " = " + AT + "(0.0);\n";
+                    if (w.defined())
+                        init += "    var acc0 = " + AT + "(0.0);\n    if (j < H && " + (backward ? "g < P.x5) { acc0 = pr_ld(g, j, 0u); }\n" : "g < P.x1) { acc0 = " + cell.gates("pr", "g") + "; }\n");
+                    else
+                        init += "    var acc" + q + " = " + AT + "(0.0);\n";
                     add += "            acc" + q + " += " + (backward ? cell.dot("w", "v_ld(P.x3, " + at + ", 0u)") : "w * v" + lane_of) + ";\n";
                     share += "    " + part + "] = acc" + q + ";\n";
                     rows += "    if (g * R + " + q + "u < P.x1) {\n        let b = g * R + " + q + "u;\n        let row = P.x0 + b;\n        var a = acc" + q + ";\n";
@@ -348,7 +362,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                     rows += (carry ? "        var c = c_ld(b, j, 0u);\n" : "") +
                             (backward ? std::string("        let start = b >= P.x5;\n") : "        let hp = old" + lane_of + ";\n") + body +
                             (carry ? "        c_st(b, j, 0u, c);\n" : "") +
-                            (backward ? "        v_st(1u - P.x3, (g * H + j) * R + " + q + "u, 0u, e);\n" : "        out" + lane_of + " = h;\n") + "    }\n";
+                            (backward && w.defined() ? "" : backward ? "        v_st(1u - P.x3, (g * H + j) * R + " + q + "u, 0u, e);\n" : "        out" + lane_of + " = h;\n") + "    }\n";
                 }
                 return cell.head() + "const UNITS = " + str(units) + "u;\nconst KL = " + str(KL) + "u;\nconst R = " + str(R) + "u;\n" +
                        (lanes > 1 ? "var<workgroup> part: array<" + AT + ", " + str(S * R) + ">;\n" : "") + "@compute @workgroup_size(" + str(S) + R"()
@@ -359,19 +373,28 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let lane = lid / UNITS;
     let N = P.x2;
     if (g >= P.x4) { return; }
-)" + init + R"(    if (j < H) {
+)" + init + (w.defined() ? std::string() : std::string(R"(    if (j < H) {
         for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {
             let w = w_ld(k, j, 0u);
-)" + (backward ? "" : "            let v = v_ld(P.x3, g, k);\n") + add + "        }\n    }\n" +
+)") + (backward ? "" : "            let v = v_ld(P.x3, g, k);\n") + add + "        }\n    }\n") +
                        (lanes > 1 ? share + "    workgroupBarrier();\n" : "") + "    if (lane != 0u || j >= H) { return; }\n" +
                        (backward ? "" : "    let old = v_ld(P.x3, g, j);\n    var out = old;\n") + rows +
                        (backward ? "" : "    v_st(1u - P.x3, g, j, out);\n") + "}\n";
             };
-            const std::string variant = str(cell.mode) + "," + str(H) + "," + str(R) + "," + str(lanes) + "," + flags;
+            const std::string variant = str(cell.mode) + "," + str(H) + "," + str(R) + "," + str(lanes) + "," + flags + (w.defined() ? "m" : "");
             const std::string src = source();
             for (int64_t i = 0; i < st.T; ++i)
             {
                 const int64_t t = down ? st.T - 1 - i : i, before = down ? t + 1 : t - 1, n = (st.bs[t] + R - 1) / R;
+                if (w.defined() && !(backward && i == 0))
+                {
+                    const int64_t rows = backward ? std::min(st.bs[before], st.bs[t]) : st.bs[t];
+                    Tensor out = pr.narrow(0, 0, rows);
+                    if (backward)
+                        at::mm_out(out, grads.narrow(0, st.off[before], rows), w);
+                    else
+                        at::mm_out(out, v.select(0, i % 2).narrow(0, 0, rows), w.t());
+                }
                 kernels::run_shader(backward ? "rnn_step_backward" : "rnn_step", ops,
                                     {st.off[t], st.bs[t], st.N, i % 2, n, i ? st.bs[before] : 0}, kernels::per_workgroup(n * unit_groups), src, variant);
             }
@@ -406,7 +429,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 xg = at::mm(rows, w_ih.t());
 
             Tensor y = at::empty({N, H}, opts), hy, cy, ws, pv;
-            std::vector<kernels::Operand> ops = {{cell.pack(w_hh, false), "w", cell.type(), false}, {xg.contiguous(), "xg", "f32", false}, {y, "y", "f32", true}};
+            std::vector<kernels::Operand> ops = {{{}, "w", cell.type(), false}, {xg.contiguous(), "xg", "f32", false}, {y, "y", "f32", true}};
             if (bh.defined())
                 ops.push_back({bh, "bh", "f32", false});
             if (cell.has_state())
@@ -422,6 +445,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 ops.push_back({pv, "pv", "f32", true});
             }
             const std::string body = cell.forward(save, bias), flags = std::string(bias ? "b" : "") + (save ? "s" : "");
+            if (use_sequence(H) || !use_matmul(H, st.B))
+                ops[0].t = cell.pack(w_hh, false);
             if (use_sequence(H))
             {
                 hy = h0.clone(at::MemoryFormat::Contiguous);
@@ -430,14 +455,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             }
             else
             {
-                const int64_t R = st.B >= 3 ? 4 : 1, groups = (st.B + R - 1) / R;
-                Tensor h = h0;
+                const bool mm = use_matmul(H, st.B);
+                const int64_t R = st.B >= 3 && !mm ? 4 : 1, groups = (st.B + R - 1) / R;
+                Tensor h = h0, pr;
                 if (st.B % R)
                     h = at::cat({h, at::zeros({groups * R - st.B, H}, opts)});
                 Tensor v = at::empty(R == 1 ? std::vector<int64_t>{2, groups, H} : std::vector<int64_t>{2, groups, H, R}, opts);
                 v.copy_(R == 1 ? h : h.reshape({groups, R, H}).transpose(1, 2));
                 ops.push_back({v, "v", R == 1 ? "f32" : "vec4<f32>", true});
-                run_steps(cell, st, false, reverse, R, ops, flags, body);
+                if (mm)
+                {
+                    pr = at::empty({st.B, cell.G * H}, opts);
+                    ops[0] = {pr, "pr", "f32", false};
+                }
+                run_steps(cell, st, false, reverse, R, ops, flags, body, mm ? w_hh : Tensor(), v, {}, pr);
                 hy = (reverse ? st.first(y) : st.last(y)).clone();
             }
             auto shape = x.sizes().vec();
@@ -461,7 +492,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
             // (Tensors in one buffer share a binding: a stage has only 8.)
             Tensor both = at::empty({mode == kGRU ? 2 * N : N, cell.G * H}, opts), d = both.narrow(0, 0, N), dr = both.narrow(0, both.size(0) - N, N), c, gh;
-            std::vector<kernels::Operand> ops = {{cell.pack(w_hh, true), "w", cell.type(), false}, {ws, "ws", cell.type(), false}, {d, "d", "f32", true}};
+            std::vector<kernels::Operand> ops = {{{}, "w", cell.type(), false}, {ws, "ws", cell.type(), false}, {d, "d", "f32", true}};
             if (mode == kLSTM || mode == kGRU)
                 ops.push_back({pv, "pv", "f32", false});
             if (mode == kGRU)
@@ -490,10 +521,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             const std::string body = std::string("var dh = a") + (gy.defined() ? " + gy_ld(row, j, 0u)" : "") + ";\n" +
                                      (with_hy ? "if (start) { dh += gh_ld(b, j, 0u); }\n" : "") + cell.backward();
             const std::string flags = std::string(gy.defined() ? "y" : "") + (with_hy ? "h" : "");
+            if (use_sequence(H) || !use_matmul(H, B))
+                ops[0].t = cell.pack(w_hh, true);
             if (use_sequence(H))
             {
                 ops.push_back({at::zeros(cell.gate_shape(B), opts), "v", cell.type(), true});
                 run_sequence(cell, st, true, !reverse, with_hy, ops, flags, body);
+            }
+            else if (use_matmul(H, B))
+            {
+                Tensor pr = at::empty({B, H}, opts);
+                ops[0] = {pr, "pr", "f32", false};
+                run_steps(cell, st, true, !reverse, 1, ops, flags, body, w_hh, {}, dr, pr);
             }
             else
             {
