@@ -429,6 +429,85 @@ namespace torch_webgpu::ops
         WG_ADAPTIVE_MAX(3)
 #undef WG_ADAPTIVE_MAX
 
+        // -------------------------------------------- fractional max pool
+        // Where windows start: pseudo-random steps from one sample, computed
+        // on the host exactly like the CPU does.  [N * C, out]
+        Tensor fractional_starts(const Tensor &samples, int64_t which, int64_t in, int64_t out, int64_t k, const Tensor &like)
+        {
+            const Tensor u = samples.select(1, which).to(at::kCPU, at::kFloat).contiguous();
+            const float *p = u.data_ptr<float>();
+            Tensor r = at::empty({u.size(0), out}, at::kLong);
+            int64_t *o = r.data_ptr<int64_t>();
+            const float alpha = out > 1 ? static_cast<float>(in - k) / static_cast<float>(out - 1) : 0.0f;
+            for (int64_t i = 0; i < u.size(0); ++i)
+                for (int64_t j = 0; j < out; ++j)
+                    *o++ = j == out - 1 ? in - k : static_cast<int>((j + p[i]) * alpha) - static_cast<int>(p[i] * alpha);
+            return r.to(like.device());
+        }
+        void fractional_max_impl(const Tensor &self, at::IntArrayRef kernel, at::IntArrayRef output, const Tensor &samples, size_t nd,
+                                 const Tensor &out, const Tensor &indices)
+        {
+            const Tensor x = batched(self, nd);
+            const int64_t NC = x.size(0) * x.size(1), n = static_cast<int64_t>(nd);
+            const Ints k = expand_n(kernel, nd, {}), o = expand_n(output, nd, {});
+            // (nn.FractionalMaxPool3d may hold samples for more inputs)
+            const Tensor u = samples.reshape({-1, n}).narrow(0, 0, NC);
+            // Flat positions [NC, out..., kernel...]
+            Tensor at = at::zeros(Ints(2 * nd + 1, 1), x.options().dtype(at::kLong));
+            int64_t taps = 1;
+            for (int64_t d = 0; d < n; ++d)
+            {
+                Ints os(2 * nd + 1, 1), ks(2 * nd + 1, 1);
+                os[0] = NC;
+                os[1 + d] = o[d];
+                ks[1 + n + d] = k[d];
+                taps *= k[d];
+                // (in 2-d the first sample is the width's)
+                const Tensor starts = fractional_starts(u, nd == 2 ? 1 - d : d, x.size(2 + d), o[d], k[d], x);
+                at = at * x.size(2 + d) + starts.view(os) + at::arange(k[d], starts.options()).view(ks);
+            }
+            const int64_t windows = c10::multiply_integers(o);
+            at = at.reshape({NC, windows, taps});
+            const Tensor vals = x.reshape({NC, -1}).gather(1, at.view({NC, windows * taps})).view({NC, windows, taps});
+            auto [best, arg] = vals.max(-1, true);
+            out.copy_(best.view(out.sizes()));
+            indices.copy_(at.gather(-1, arg).view(indices.sizes()));
+        }
+#define WG_FRACTIONAL_MAX(ND)                                                                                       \
+    std::tuple<Tensor, Tensor> fractional_max_pool##ND##d_fn(const Tensor &self, at::IntArrayRef k, at::IntArrayRef o,  \
+                                                             const Tensor &samples)                                     \
+    {                                                                                                                   \
+        Functional<at::meta::structured_fractional_max_pool##ND##d, 2> op;                                              \
+        op.meta(self, k, o, samples);                                                                                   \
+        fractional_max_impl(self, k, o, samples, ND, op.outputs_[0], op.outputs_[1]);                                   \
+        return {std::move(op.outputs_[0]), std::move(op.outputs_[1])};                                                  \
+    }                                                                                                                   \
+    std::tuple<Tensor &, Tensor &> fractional_max_pool##ND##d_out_fn(const Tensor &self, at::IntArrayRef k,             \
+                                                                     at::IntArrayRef o, const Tensor &samples,          \
+                                                                     Tensor &out, Tensor &indices)                      \
+    {                                                                                                                   \
+        Out<at::meta::structured_fractional_max_pool##ND##d, 2> op(out, indices);                                       \
+        op.meta(self, k, o, samples);                                                                                   \
+        fractional_max_impl(self, k, o, samples, ND, op.maybe_get_output(0), op.maybe_get_output(1));                   \
+        op.finish();                                                                                                    \
+        return {out, indices};                                                                                          \
+    }                                                                                                                   \
+    Tensor fractional_max_pool##ND##d_backward_fn(const Tensor &grad, const Tensor &self, at::IntArrayRef,              \
+                                                  at::IntArrayRef, const Tensor &indices)                               \
+    {                                                                                                                   \
+        return unbatch(scatter_grad(batched(grad, ND), batched(indices, ND), batched(self, ND), ND), self, ND);         \
+    }                                                                                                                   \
+    Tensor &fractional_max_pool##ND##d_backward_out_fn(const Tensor &grad, const Tensor &self, at::IntArrayRef k,       \
+                                                       at::IntArrayRef o, const Tensor &indices, Tensor &gi)            \
+    {                                                                                                                   \
+        Tensor r = fractional_max_pool##ND##d_backward_fn(grad, self, k, o, indices);                                   \
+        at::native::resize_output(gi, r.sizes());                                                                       \
+        return gi.copy_(r);                                                                                             \
+    }
+        WG_FRACTIONAL_MAX(2)
+        WG_FRACTIONAL_MAX(3)
+#undef WG_FRACTIONAL_MAX
+
         // ------------------------------------------------------ max_unpool
         Tensor max_unpool_nd(const Tensor &self, const Tensor &indices, at::IntArrayRef output_size, size_t nd)
         {
@@ -482,6 +561,14 @@ namespace torch_webgpu::ops
 
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
     {
+        m.impl("fractional_max_pool2d", TORCH_FN(fractional_max_pool2d_fn));
+        m.impl("fractional_max_pool2d.output", TORCH_FN(fractional_max_pool2d_out_fn));
+        m.impl("fractional_max_pool2d_backward", TORCH_FN(fractional_max_pool2d_backward_fn));
+        m.impl("fractional_max_pool2d_backward.grad_input", TORCH_FN(fractional_max_pool2d_backward_out_fn));
+        m.impl("fractional_max_pool3d", TORCH_FN(fractional_max_pool3d_fn));
+        m.impl("fractional_max_pool3d.output", TORCH_FN(fractional_max_pool3d_out_fn));
+        m.impl("fractional_max_pool3d_backward", TORCH_FN(fractional_max_pool3d_backward_fn));
+        m.impl("fractional_max_pool3d_backward.grad_input", TORCH_FN(fractional_max_pool3d_backward_out_fn));
         m.impl("max_pool3d_with_indices", TORCH_FN(max_pool3d_with_indices_fn));
         m.impl("max_pool3d_with_indices.out", TORCH_FN(max_pool3d_with_indices_out_fn));
         m.impl("max_pool3d_with_indices_backward", TORCH_FN(max_pool3d_with_indices_backward_fn));

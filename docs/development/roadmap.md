@@ -81,7 +81,8 @@ Phases: (1) completeness and correctness, (2) per-op performance,
 5. **Eager completeness gaps** (currently CPU fallback): eigh, SVD (one-
    sided Jacobi with a dispatch per round was tried: 3-10x slower than via
    the CPU for single matrices), eig, lstsq, LDL; complex linalg, cumsum / cumprod and
-   scatter; segment_reduce, binomial sampling, quantization; of the sparse operators,
+   scatter; the Dirichlet / Beta sampling gradient (its formula needs
+   float64), learnable and moving-average fake quantization; of the sparse operators,
    softmax, `sum` over CSR dimensions and the gradient of `sum`. `python scripts/op_coverage.py --missing` lists all.
    LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the
    CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel

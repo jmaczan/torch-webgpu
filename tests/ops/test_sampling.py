@@ -147,3 +147,25 @@ def test_matrix_exp(scale):
     y.sum().backward()
     dy.sum().backward()
     torch.testing.assert_close(da.grad.cpu(), a.grad, atol=1e-3 * a.grad.abs().max().item(), rtol=0)
+
+
+@pytest.mark.parametrize("n,p", [(1, 0.3), (12, 0.4), (40, 0.05), (40, 0.95), (100, 0.5), (1000, 0.013), (5000, 0.77), (1e6, 1e-6), (1e6, 0.2)])
+def test_binomial(n, p):
+    s = torch.binomial(torch.full((N,), float(n), device=D), torch.full((N,), p, device=D))
+    assert (s >= 0).all() and (s <= n).all() and (s == s.round()).all()
+    close(s, n * p, n * p * (1 - p))
+    if n <= 5000:  # chi-squared against the exact probabilities
+        k = torch.arange(n + 1, dtype=torch.float64)
+        lp = math.lgamma(n + 1) - torch.lgamma(k + 1) - torch.lgamma(n - k + 1) + k * math.log(p) + (n - k) * math.log1p(-p)
+        expect = lp.exp() * N
+        seen = torch.bincount(s.long().cpu(), minlength=int(n) + 1).double()
+        big = expect > 10
+        chi = ((seen - expect)[big] ** 2 / expect[big]).sum().item()
+        dof = max(int(big.sum()) - 1, 1)
+        assert chi < dof + 5 * math.sqrt(2 * dof) + 10
+
+
+def test_binomial_edges():
+    c, p = torch.tensor([0.0, 5, 5, float("nan"), 5]), torch.tensor([0.5, 0, 1, 0.5, float("nan")])
+    torch.testing.assert_close(torch.binomial(c.to(D), p.to(D)).cpu(), torch.tensor([0.0, 0, 5, float("nan"), float("nan")]), equal_nan=True)
+    assert torch.binomial(c[1:2].to(D), torch.rand(3, 1, device=D)).shape == (3, 1)

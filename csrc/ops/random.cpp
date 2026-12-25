@@ -81,7 +81,7 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
         // scalars) over self in place, then advances the generator.
         void rng_fill(Tensor &self, const std::optional<at::Generator> &gen, const char *name, const std::string &code_f,
                       const std::string &code_i, std::vector<std::pair<Scalar, CT>> extra_scalars, CT out_ct,
-                      const Tensor &input = Tensor(), const std::string *helpers = nullptr)
+                      const Tensor &input = Tensor(), const std::string *helpers = nullptr, const Tensor &input2 = Tensor())
         {
             if (self.numel() == 0)
                 return;
@@ -97,6 +97,8 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
             cfg.add_output(out).resize_outputs(false).check_all_same_dtype(false).set_check_mem_overlap(false);
             if (input.defined())
                 cfg.add_const_input(input);
+            if (input2.defined())
+                cfg.add_const_input(input2);
             auto iter = cfg.build();
             ElementwiseOp op;
             op.name = name;
@@ -375,6 +377,73 @@ fn poisson(lam: f32, idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: 
     }
     return floor(lam);
 }
+// x log(x / m) + m - x, without cancellation near x = m
+fn deviance(x: f32, m: f32) -> f32 {
+    if (x <= 0.0) { return m; }
+    let e = (x - m) / m;
+    if (abs(e) < 0.1) { return m * e * e * (0.5 + e * (-1.0 / 6.0 + e * (1.0 / 12.0 + e * (-0.05 + e / 30.0)))); }
+    return m * ((1.0 + e) * log(1.0 + e) - e);
+}
+// log(k!) minus Stirling's formula
+fn stirling_tail(k: f32) -> f32 {
+    if (k < 1.0) { return 0.0; }
+    let r = 1.0 / k;
+    return r * (1.0 / 12.0 - r * r * (1.0 / 360.0 - r * r / 1260.0));
+}
+// log of the binomial probability of k, 0 < k < n (Loader)
+fn binomial_logp(k: f32, n: f32, p: f32) -> f32 {
+    return stirling_tail(n) - stirling_tail(k) - stirling_tail(n - k) - deviance(k, n * p) - deviance(n - k, n * (1.0 - p)) +
+           0.5 * log(n / (6.283185307179586 * k * (n - k)));
+}
+fn binomial(count: f32, prob: f32, idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 {
+    if (isnan_f(count) || isnan_f(prob)) { return nan_f(); }
+    if (count <= 0.0 || prob <= 0.0) { return 0.0; }
+    if (prob >= 1.0) { return count; }
+    let flip = prob > 0.5;
+    let p = select(prob, 1.0 - prob, flip);
+    var r = Rng(idx, 0u, vec2<u32>(seed_lo, seed_hi), vec2<u32>(off_lo, off_hi));
+    var k = 0.0;
+    if (count * p < 10.0) {
+        // Sums of geometric gaps between successes
+        let l = select(log(1.0 - p), -p * (1.0 + p * (0.5 + p / 3.0)), p < 1e-2);
+        var at = 0.0;
+        for (var i = 0u; i < 32u; i++) {
+            let w = rng_next(&r);
+            var done = false;
+            for (var j = 0u; j < 4u; j++) {
+                at += ceil(log(u01_open0(w[j])) / l);
+                if (at > count) { done = true; break; }
+                k += 1.0;
+            }
+            if (done) { break; }
+        }
+    } else {
+        // Hormann's transformed rejection (BTRS)
+        let spq = sqrt(count * p * (1.0 - p));
+        let b = 1.15 + 2.53 * spq;
+        let a = -0.0873 + 0.0248 * b + 0.01 * p;
+        let c = count * p + 0.5;
+        let vr = 0.92 - 4.2 / b;
+        let alpha = (2.83 + 5.1 / b) * spq;
+        let mode = binomial_logp(floor((count + 1.0) * p), count, p);
+        k = floor(count * p);
+        for (var i = 0u; i < 64u; i++) {
+            let w = rng_next(&r);
+            let u = u01(w.x) - 0.5;
+            let v = u01_open0(w.y);
+            let us = 0.5 - abs(u);
+            let x = floor((2.0 * a / max(us, 1e-9) + b) * u + c);
+            if (us >= 0.07 && v <= vr) { k = x; break; }
+            if (x < 0.0 || x > count) { continue; }
+            var lp = 0.0;
+            if (x < 0.5) { lp = count * log(1.0 - p); }
+            else if (x > count - 0.5) { lp = count * log(p); }
+            else { lp = binomial_logp(x, count, p); }
+            if (log(v * alpha / (a / (us * us) + b)) <= lp - mode) { k = x; break; }
+        }
+    }
+    return select(k, count - k, flip);
+}
 )";
             return s;
         }
@@ -396,6 +465,15 @@ fn poisson(lam: f32, idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: 
             if (!gpu_dtypes_ok({self}))
                 return WEBGPU_FALLBACK0(poisson)(self, gen);
             return sample_from(self, gen, "poisson", "poisson(x0, " RNG_ARGS ")");
+        }
+        Tensor binomial_fn(const Tensor &count, const Tensor &prob, std::optional<at::Generator> gen)
+        {
+            if (!gpu_dtypes_ok({count, prob}))
+                return WEBGPU_FALLBACK0(binomial)(count, prob, gen);
+            Tensor out = at::empty(at::infer_size(count.sizes(), prob.sizes()), count.options().dtype(at::kFloat));
+            rng_fill(out, gen, "binomial", "binomial(x0, x1, " RNG_ARGS ")", "", {}, CT::F32, count.to(at::kFloat).expand_as(out), &rejection_wgsl(),
+                     prob.to(at::kFloat).expand_as(out));
+            return out.to(count.scalar_type());
         }
         Tensor sample_dirichlet_fn(const Tensor &self, std::optional<at::Generator> gen)
         {
@@ -580,6 +658,7 @@ fn main() {
         m.impl("_standard_gamma", TORCH_FN(standard_gamma_fn));
         m.impl("_sample_dirichlet", TORCH_FN(sample_dirichlet_fn));
         m.impl("poisson", TORCH_FN(poisson_fn));
+        m.impl("binomial", TORCH_FN(binomial_fn));
         m.impl("normal.Tensor_float", TORCH_FN(normal_tf_fn));
         m.impl("normal.float_Tensor", TORCH_FN(normal_ft_fn));
         m.impl("normal.Tensor_Tensor", TORCH_FN(normal_tt_fn));
