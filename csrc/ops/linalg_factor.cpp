@@ -1,13 +1,16 @@
 // Cholesky, LU, triangular solves, and what follows from them (solve, inv,
-// det, slogdet, lu_solve, cholesky_solve, ...), and QR, for float32.
+// det, slogdet, lu_solve, cholesky_solve, ...), QR, and the eigenvalue and
+// singular value decompositions of small matrices, for float32.
 
 #include <ATen/ATen.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/_linalg_det_meta.h>
+#include <ATen/ops/_linalg_eigh_meta.h>
 #include <ATen/ops/_linalg_slogdet_meta.h>
 #include <ATen/ops/_linalg_solve_ex_meta.h>
+#include <ATen/ops/_linalg_svd_meta.h>
 #include <ATen/ops/linalg_qr_meta.h>
 #include <ATen/ops/linalg_cholesky_ex_meta.h>
 #include <ATen/ops/linalg_inv_ex_meta.h>
@@ -629,6 +632,128 @@ namespace torch_webgpu::ops
             op.finish();
             return {q, r};
         }
+
+        // ----------------------------------------------------- eigh, svd
+        constexpr int64_t kMaxJacobi = 64;
+        // Large matrices, and medium ones that are few, are faster through
+        // the CPU.
+        bool jacobi_ok(const Tensor &a)
+        {
+            const int64_t n = std::min(a.size(-1), a.size(-2));
+            return n <= kMaxJacobi / 2 || (n <= kMaxJacobi && batches(a.sizes()) >= 16);
+        }
+
+        void check_finite(const Tensor &info, const char *name, at::IntArrayRef a_sizes)
+        {
+            at::_linalg_check_errors(info.reshape(a_sizes.slice(0, a_sizes.size() - 2)), name, a_sizes.size() == 2);
+        }
+
+        bool eigh_ok(const Tensor &a)
+        {
+            return ok({a}) && a.dim() >= 2 && a.size(-1) == a.size(-2) && jacobi_ok(a) && kernels::jacobi_fits(a.size(-1), a.size(-1), false);
+        }
+        void eigh_impl(const Tensor &a, std::string_view uplo, bool compute_v, const Tensor &w, const Tensor &v)
+        {
+            const bool upper = uplo == "U" || uplo == "u";
+            const Tensor x = flat(upper ? a.mT() : a), info = ints({x.size(0)}, a);
+            const Tensor wf = at::empty({x.size(0), x.size(1)}, a.options()), vf = compute_v ? at::empty(x.sizes(), a.options()) : Tensor();
+            kernels::jacobi_eigh(x, wf, vf, info);
+            check_finite(info, "linalg.eigh", a.sizes());
+            put(w, wf);
+            if (compute_v)
+                put(v, vf);
+        }
+        std::tuple<Tensor, Tensor> eigh_fn(const Tensor &a, std::string_view uplo, bool compute_v)
+        {
+            if (!eigh_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_eigh)(a, uplo, compute_v);
+            Functional<at::meta::structured__linalg_eigh, 2> op;
+            op.meta(a, uplo, compute_v);
+            eigh_impl(a, uplo, compute_v, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> eigh_out_fn(const Tensor &a, std::string_view uplo, bool compute_v, Tensor &w, Tensor &v)
+        {
+            if (!eigh_ok(a))
+                return WEBGPU_FALLBACK(_linalg_eigh, eigenvalues)(a, uplo, compute_v, w, v);
+            Out<at::meta::structured__linalg_eigh, 2> op(w, v);
+            op.meta(a, uplo, compute_v);
+            eigh_impl(a, uplo, compute_v, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {w, v};
+        }
+
+        struct Svd
+        {
+            Tensor u, s, v; // [B, m, k], [B, k], [B, n, k]; k = min(m, n)
+        };
+        // full: the k columns of u (v if m < n) are extended to a square matrix.
+        Svd small_svd(const Tensor &a, bool uv, bool full, const Tensor &info)
+        {
+            const int64_t B = a.size(0), m = a.size(1), n = a.size(2);
+            if (m < n)
+            {
+                Svd t = small_svd(a.transpose(1, 2), uv, full, info);
+                return {t.v, t.s, t.u};
+            }
+            full = full && uv && m > n;
+            Svd r;
+            r.s = at::empty({B, n}, a.options());
+            if (uv)
+                r.v = at::empty({B, n, n}, a.options());
+            if (!full && m <= 2 * n && kernels::jacobi_fits(m, n, uv))
+            {
+                if (uv)
+                    r.u = at::empty({B, m, n}, a.options());
+                kernels::jacobi_svd(a, r.s, r.u, r.v, info);
+                return r;
+            }
+            // Tall: those of R in A = Q R.
+            const Qr f = qr_factor(a);
+            const Tensor ur = uv ? identity(B, m, full ? m : n, a) : Tensor();
+            kernels::jacobi_svd(f.a.narrow(1, 0, n).triu(), r.s, uv ? ur.narrow(1, 0, n).narrow(2, 0, n) : ur, r.v, info);
+            if (uv)
+                kernels::apply_reflectors(f.a, f.tau, ur, false);
+            r.u = ur;
+            return r;
+        }
+        bool svd_ok(const Tensor &a)
+        {
+            const int64_t n = std::min(a.size(-1), a.size(-2));
+            return qr_ok(a) && jacobi_ok(a) && kernels::jacobi_fits(n, n, true);
+        }
+        void svd_impl(const Tensor &a, bool full, bool uv, const Tensor &u, const Tensor &s, const Tensor &vh)
+        {
+            const Tensor x = flat(a), info = ints({x.size(0)}, a);
+            const Svd r = small_svd(x, uv, full, info);
+            check_finite(info, "linalg.svd", a.sizes());
+            put(s, r.s);
+            if (uv)
+            {
+                put(u, r.u);
+                put(vh, r.v.transpose(1, 2));
+            }
+        }
+        std::tuple<Tensor, Tensor, Tensor> svd_fn(const Tensor &a, bool full, bool uv, std::optional<std::string_view> driver)
+        {
+            if (!svd_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_svd)(a, full, uv, driver);
+            Functional<at::meta::structured__linalg_svd, 3> op;
+            op.meta(a, full, uv, driver);
+            svd_impl(a, full, uv, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> svd_out_fn(const Tensor &a, bool full, bool uv, std::optional<std::string_view> driver, Tensor &u,
+                                                            Tensor &s, Tensor &vh)
+        {
+            if (!svd_ok(a))
+                return WEBGPU_FALLBACK(_linalg_svd, U)(a, full, uv, driver, u, s, vh);
+            Out<at::meta::structured__linalg_svd, 3> op(u, s, vh);
+            op.meta(a, full, uv, driver);
+            svd_impl(a, full, uv, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2));
+            op.finish();
+            return {u, s, vh};
+        }
     }
 
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
@@ -666,5 +791,9 @@ namespace torch_webgpu::ops
         m.impl("ormqr.out", TORCH_FN(ormqr_out_fn));
         m.impl("linalg_qr", TORCH_FN(qr_fn));
         m.impl("linalg_qr.out", TORCH_FN(qr_out_fn));
+        m.impl("_linalg_eigh", TORCH_FN(eigh_fn));
+        m.impl("_linalg_eigh.eigenvalues", TORCH_FN(eigh_out_fn));
+        m.impl("_linalg_svd", TORCH_FN(svd_fn));
+        m.impl("_linalg_svd.U", TORCH_FN(svd_out_fn));
     }
 }

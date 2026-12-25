@@ -35,4 +35,13 @@ namespace torch_webgpu::kernels
     // c <- Q c (or Q^T c) for the tau.size(1) reflectors in a's columns.
     // c_is_identity: c holds an identity (Q c only), whose zeros are skipped.
     void apply_reflectors(const at::Tensor &a, const at::Tensor &tau, const at::Tensor &c, bool transpose, bool c_is_identity = false);
+
+    // Batches of small matrices (jacobi.cpp). info: int32 [B], 1 for inputs
+    // that are not finite.
+    bool jacobi_fits(int64_t m, int64_t n, bool rotations); // in shared memory
+    // Ascending eigenvalues w [B, n] and eigenvectors (unless undefined) of
+    // symmetric matrices, of which the lower triangle is read.
+    void jacobi_eigh(const at::Tensor &a, const at::Tensor &w, const at::Tensor &vectors, const at::Tensor &info);
+    // a [B, m, n] = u diag(s) v^T, m >= n; u and v both or neither defined.
+    void jacobi_svd(const at::Tensor &a, const at::Tensor &s, const at::Tensor &u, const at::Tensor &v, const at::Tensor &info);
 }
