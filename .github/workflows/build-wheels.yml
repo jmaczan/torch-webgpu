@@ -466,10 +466,9 @@ jobs:
       - name: Train a small model
         shell: bash
         # Linux: lavapipe. macOS: Metal. Windows: WARP, the software D3D12
-        # adapter, which not every runner image offers.
+        # adapter, which not every runner image offers. (Dawn lists it like a
+        # GPU: asking for a fallback adapter excludes all of D3D12.)
         continue-on-error: ${{ runner.os == 'Windows' }}
-        env:
-          TORCH_WEBGPU_FORCE_FALLBACK_ADAPTER: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           cat > smoke.py <<'EOF'
           import torch, torch_webgpu
@@ -492,4 +491,4 @@ jobs:
           assert losses[-1] < 0.5 * losses[0]
           EOF
           python smoke.py 2>&1 | tee smoke.log || {
-            tail -8 smoke.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
+            tail -16 smoke.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
