@@ -1,7 +1,8 @@
 // scaled_dot_product_attention through PyTorch's "overrideable" SDPA backend:
 // our _fused_sdp_choice picks the fused WGSL kernel (kernels/attention) when
-// it applies (no dropout, head dims <= 128, enough shared memory) and the
-// math path otherwise. The backward recomputes the probabilities (math form).
+// it applies (no dropout, head dims <= 128 (256 for long sequences), enough
+// shared memory) and the math path otherwise. The backward recomputes the
+// probabilities in chunks of query rows.
 
 #include <ATen/ATen.h>
 
@@ -12,6 +13,7 @@
 
 #include <cmath>
 
+#include "core/binding_set.h"
 #include "kernels/attention.h"
 #include "ops/common.h"
 
@@ -39,16 +41,18 @@ namespace torch_webgpu::ops
                 (!enable_gqa && q.size(1) != k.size(1)))
                 return math;
             // Decode shapes (a few queries): the decode kernel, one workgroup
-            // per query row. Otherwise the flash kernel (blocks of 16 rows).
+            // per query row. Otherwise the flash kernel (blocks of 16+ rows).
             const bool decode = q.size(2) <= kernels::kDecodeMaxQueries &&
                                 kernels::attention_decode_fits(k.size(2), q.size(3), v.size(3));
             if (!decode && !kernels::attention_fits(q.size(3), v.size(3)))
                 return math;
-            // The flash kernel works on blocks of 16 query rows; for other
+            // The flash kernel works on blocks of 16 or more query rows; for other
             // short query blocks the math path parallelizes better over keys,
             // unless its materialized scores would be large.
             const double score_bytes = 4.0 * q.size(0) * q.size(1) * q.size(2) * k.size(2);
             if (!decode && q.size(2) < 16 && score_bytes < 64.0 * (1 << 20))
+                return math;
+            if (!decode && std::max(q.size(3), v.size(3)) > kernels::kAttentionFastHeadDim && score_bytes < 256.0 * (1 << 20))
                 return math;
             if (mask.has_value() && mask->defined())
             {
@@ -94,6 +98,14 @@ namespace torch_webgpu::ops
             return scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(q.size(-1)));
         }
 
+        // Boolean masks (True = visible) as additive ones.
+        Tensor additive_bias(const Tensor &mask, const at::TensorOptions &opts)
+        {
+            if (!mask.defined() || mask.scalar_type() != at::kBool)
+                return mask;
+            return at::where(mask, at::zeros({}, opts), at::full({}, -std::numeric_limits<double>::infinity(), opts));
+        }
+
         std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt, Tensor, Tensor, Tensor>
         sdpa_overrideable_fn(const Tensor &q, const Tensor &k, const Tensor &v, const std::optional<Tensor> &attn_bias,
                              double dropout_p, bool is_causal, bool, std::optional<double> scale)
@@ -105,9 +117,7 @@ namespace torch_webgpu::ops
             Tensor bias;
             if (attn_bias.has_value() && attn_bias->defined())
             {
-                bias = attn_bias->scalar_type() == at::kBool
-                           ? at::where(*attn_bias, at::zeros({}, q.options()), at::full({}, -std::numeric_limits<double>::infinity(), q.options()))
-                           : *attn_bias;
+                bias = additive_bias(*attn_bias, q.options());
                 bias = bias.expand({B, H, Lq, Lk});
             }
             if (Lq <= kernels::kDecodeMaxQueries && kernels::attention_decode_fits(Lk, q.size(3), Dv))
@@ -121,44 +131,108 @@ namespace torch_webgpu::ops
             return {out, lse, Tensor(), Tensor(), Lq, Lk, seed, offset, Tensor()};
         }
 
-        // Math-form backward with recomputed probabilities (GQA: kv heads are
-        // shared by H / Hk query heads, whose gradients are summed).
+        // Scores per chunk of the backward (two float32 buffers of them), and
+        // the chunk size below which skipping masked keys doesn't pay.
+        constexpr int64_t kMaxScores = int64_t(1) << 26, kCausalChunk = int64_t(12) << 20;
+
+        // Backward from recomputed probabilities: five matrix products around
+        // one elementwise kernel.
         std::tuple<Tensor, Tensor, Tensor, Tensor> sdpa_overrideable_backward_fn(
             const Tensor &grad_out, const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &attn_bias,
-            std::array<bool, 4> mask, const Tensor &out, const Tensor &, const Tensor &, const Tensor &, c10::SymInt,
+            std::array<bool, 4> mask, const Tensor &out, const Tensor &lse, const Tensor &, const Tensor &, c10::SymInt,
             c10::SymInt, double, bool is_causal, const Tensor &, const Tensor &, std::optional<double> scale)
         {
-            const int64_t B = q.size(0), H = q.size(1), Lq = q.size(2), Hk = k.size(1), Lk = k.size(2);
+            const int64_t B = q.size(0), H = q.size(1), Lq = q.size(2), D = q.size(3);
+            const int64_t Hk = k.size(1), Lk = k.size(2);
             const int64_t G = H / Hk;
             const double sc = scale_of(q, scale);
+            if (out.numel() == 0 || Lk == 0)
+                return {at::zeros_like(q), at::zeros_like(k), at::zeros_like(v), attn_bias.defined() ? at::zeros_like(attn_bias) : Tensor()};
             const auto acc = at::kFloat;
-            Tensor qf = q.to(acc), kf = k.to(acc), vf = v.to(acc), go = grad_out.to(acc), of = out.to(acc);
-            Tensor kk = G > 1 ? kf.repeat_interleave(G, 1) : kf, vv = G > 1 ? vf.repeat_interleave(G, 1) : vf;
-            Tensor s = at::matmul(qf, kk.transpose(-2, -1)).mul_(sc);
-            if (attn_bias.defined())
-                s = s + (attn_bias.scalar_type() == at::kBool
-                             ? at::where(attn_bias, at::zeros({}, s.options()), at::full({}, -std::numeric_limits<double>::infinity(), s.options()))
-                             : attn_bias.to(acc));
+            const bool float_bias = attn_bias.defined() && attn_bias.scalar_type() != at::kBool;
+            Tensor bias = additive_bias(attn_bias, q.options());
+            if (bias.defined())
+                bias = bias.expand({B, H, Lq, Lk});
+            // [B, Hk, G * L, D] float32: the query heads sharing a kv head act
+            // as more queries, so the products sum their gradients.
+            auto rows = [&](const Tensor &t)
+            { return t.to(acc).reshape({B, Hk, t.size(1) / Hk, t.size(2), t.size(3)}).contiguous(); };
+            Tensor qf = rows(q), go = rows(grad_out), kf = rows(k).squeeze(2), vf = rows(v).squeeze(2);
+            Tensor dot = (go * rows(out)).sum(-1).view({B, H, Lq});
+
+            // In chunks of query rows: bounds the memory of the scores, and
+            // causal chunks skip the keys after their last row.
+            const int64_t total = B * H * Lq * Lk;
+            const int64_t max_scores = std::min<int64_t>(kMaxScores, core::max_binding_size() / 4);
+            int64_t step = std::max<int64_t>(max_scores / (B * H * Lk), 1);
             if (is_causal)
-                s.masked_fill_(at::ones({Lq, Lk}, q.options().dtype(at::kBool)).triu(1), -std::numeric_limits<double>::infinity());
-            Tensor p = at::_safe_softmax(s, -1);
+                if (const int64_t chunks = std::min<int64_t>({4, total / kCausalChunk, Lq / 64}); chunks > 1)
+                    step = std::min(step, (Lq + chunks - 1) / chunks);
             Tensor gq, gk, gv, gb;
-            Tensor dp = at::matmul(go, vv.transpose(-2, -1));
-            Tensor ds = p * (dp - (go * of).sum(-1, true));
             if (mask[0])
-                gq = at::matmul(ds, kk).mul_(sc).to(q.scalar_type());
-            if (mask[1])
+                gq = at::empty({B, H, Lq, D}, q.options().dtype(acc));
+            if (mask[3] && float_bias)
+                gb = at::zeros(attn_bias.sizes(), q.options().dtype(acc));
+            // (the score gradients come with the scale applied, except for the bias)
+            auto scaled = [&](Tensor t) { return gb.defined() ? t.mul_(sc) : t; };
+            for (int64_t q0 = 0; q0 < Lq; q0 += step)
             {
-                Tensor t = at::matmul(ds.transpose(-2, -1), qf).mul_(sc);
-                gk = (G > 1 ? t.view({B, Hk, G, Lk, -1}).sum(2) : t).to(k.scalar_type());
+                const int64_t n = std::min(step, Lq - q0), nk = is_causal ? std::min(Lk, q0 + n) : Lk;
+                auto part = [&](const Tensor &t) { return t.narrow(3, q0, n).reshape({B, Hk, G * n, t.size(4)}); };
+                Tensor kn = kf.narrow(2, 0, nk), vn = vf.narrow(2, 0, nk), qn = part(qf), gn = part(go);
+                Tensor bn = bias.defined() ? bias.narrow(2, q0, n).narrow(3, 0, nk) : Tensor();
+                const std::vector<int64_t> shape{B, H, n, nk};
+                Tensor p = at::matmul(qn, kn.transpose(-2, -1)), ds = at::matmul(gn, vn.transpose(-2, -1));
+                // The rows' maxima and sums; log-sum-exp holds both, except
+                // when a finite mask value (finfo.min) covers a whole row.
+                Tensor stats = at::empty({3, B, H, n}, q.options().dtype(acc));
+                if (float_bias)
+                {
+                    Tensor s = at::add(bn, p.view(shape), sc).to(acc);
+                    if (is_causal)
+                        s.masked_fill_(at::ones({n, nk}, q.options().dtype(at::kBool)).triu(q0 + 1), -std::numeric_limits<double>::infinity());
+                    Tensor m = s.amax(-1, true);
+                    stats[0].copy_(m.squeeze(-1));
+                    stats[1].copy_(s.sub_(m).exp_().sum(-1));
+                }
+                else
+                {
+                    stats[0].copy_(lse.narrow(2, q0, n));
+                    stats[1].fill_(1.0);
+                }
+                stats[2].copy_(dot.narrow(2, q0, n));
+                kernels::run_attention_score_grads(p.view(shape), ds.view(shape), bn, stats, is_causal, q0, sc, gb.defined() ? 1.0 : sc);
+                auto accumulate = [&](Tensor &sum, const Tensor &like, Tensor part)
+                {
+                    if (!sum.defined() && nk == Lk)
+                        sum = part;
+                    else
+                    {
+                        if (!sum.defined())
+                            sum = at::zeros_like(like);
+                        sum.narrow(2, 0, nk).add_(part);
+                    }
+                };
+                if (mask[0])
+                    gq.narrow(2, q0, n).copy_(scaled(at::matmul(ds, kn)).view({B, H, n, D}));
+                if (mask[1])
+                    accumulate(gk, kf, scaled(at::matmul(ds.transpose(-2, -1), qn)));
+                if (mask[2])
+                    accumulate(gv, vf, at::matmul(p.transpose(-2, -1), gn));
+                if (gb.defined())
+                {
+                    Tensor target = gb;
+                    while (target.dim() < 4)
+                        target = target.unsqueeze(0);
+                    if (target.size(2) != 1)
+                        target = target.narrow(2, q0, n);
+                    if (target.size(3) != 1)
+                        target = target.narrow(3, 0, nk);
+                    target.add_(ds.view(shape).sum_to_size(target.sizes()));
+                }
             }
-            if (mask[2])
-            {
-                Tensor t = at::matmul(p.transpose(-2, -1), go);
-                gv = (G > 1 ? t.view({B, Hk, G, Lk, -1}).sum(2) : t).to(v.scalar_type());
-            }
-            if (mask[3] && attn_bias.defined() && attn_bias.scalar_type() != at::kBool)
-                gb = ds.sum_to_size(attn_bias.sizes()).to(attn_bias.scalar_type());
+            auto finish = [](const Tensor &t, const Tensor &like) { return t.defined() ? t.to(like.scalar_type()) : t; };
+            gq = finish(gq, q), gk = finish(gk, k), gv = finish(gv, v), gb = finish(gb, attn_bias);
             // Gradients take their input's layout (empty_like in the meta).
             auto like = [](const Tensor &g, const Tensor &t)
             {

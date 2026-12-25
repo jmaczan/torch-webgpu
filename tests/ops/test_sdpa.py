@@ -2,6 +2,8 @@
 CPU: shapes, causal masking, GQA, boolean / float / broadcast masks, fully
 masked rows, half types, and gradients."""
 
+import contextlib
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,6 +19,12 @@ CASES = [  # (B, H, Hk, Lq, Lk, head dim)
     (1, 3, 3, 70, 20, 8),       # Lq > Lk
     (2, 2, 1, 33, 33, 80),
     (1, 2, 2, 5, 5, 160),       # head dim beyond the fused kernel -> math path
+    # enough heads for tiles of 32 / 64 query rows
+    (8, 16, 4, 130, 130, 64),
+    (4, 16, 16, 140, 100, 32),
+    (4, 16, 8, 130, 70, 80),
+    (2, 32, 32, 130, 65, 128),
+    (3, 12, 12, 200, 49, 100),
 ]
 
 
@@ -62,6 +70,96 @@ def test_fully_masked_rows_are_zero():
     out = F.scaled_dot_product_attention(q.to(D), k.to(D), v.to(D), attn_mask=mask.to(D))
     close(out, F.scaled_dot_product_attention(q, k, v, attn_mask=mask), 1e-4)
     assert torch.equal(out[0, :, 1].cpu(), torch.zeros(2, 16))
+
+
+def grads(q, k, v, mask, g, causal=False, device=D, dtype=torch.float32, kernel=None):
+    """Output and gradients (q, k, v, and the mask if it requires grad)."""
+    ts = [t.detach().to(device, dtype).requires_grad_() for t in (q, k, v)]
+    if mask is not None:
+        m = mask.detach().to(device, dtype if mask.is_floating_point() else None)
+        ts.append(m.requires_grad_() if mask.requires_grad else m)
+    with torch.nn.attention.sdpa_kernel(kernel) if kernel else contextlib.nullcontext():
+        out = F.scaled_dot_product_attention(*ts, is_causal=causal)
+    out.backward(g.to(device, dtype))
+    return [out] + [t.grad for t in ts if t.requires_grad]
+
+
+@pytest.mark.parametrize("heads", [4, 128])
+def test_rows_masked_with_finite_values(heads):
+    """finfo.min over a whole row (Hugging Face masks): uniform attention,
+    also in the gradients (log-sum-exp can't represent the row's sum)."""
+    B, L, d = heads // 4, 40, 16
+    q, k, v, g = [torch.randn(B, 4, L, d) for _ in range(4)]
+    mask = torch.zeros(B, 1, L, L).masked_fill(torch.ones(L, L, dtype=torch.bool).triu(1), torch.finfo(torch.float32).min)
+    mask[:, :, :5] = torch.finfo(torch.float32).min
+    ref = grads(q, k, v, mask, g, device="cpu", dtype=torch.float64, kernel=torch.nn.attention.SDPBackend.MATH)
+    for a, e in zip(grads(q, k, v, mask, g), ref):
+        close(a, e, 1e-3)
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+@pytest.mark.parametrize("masking", ["causal", "bool"])
+def test_masked_values_do_not_leak(masking, bad):
+    """inf / NaN keys and values reach only the queries that see them."""
+    q, k, v = [torch.randn(2, 8, 100, 32) for _ in range(3)]
+    mask = torch.ones(100, 100, dtype=torch.bool).tril()
+    clean = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    k[:, :, 71], v[:, :, 70:75] = bad, bad
+    kw = dict(is_causal=True) if masking == "causal" else dict(attn_mask=mask.to(D))
+    out = F.scaled_dot_product_attention(q.to(D), k.to(D), v.to(D), **kw).cpu()
+    close(out[:, :, :70], clean[:, :, :70], 2e-4)
+    assert not torch.isfinite(out[:, :, 75:]).any()
+
+
+def test_backward_with_mask_gradient():
+    B, H, L = 2, 4, 33
+    q, k, v, g = [torch.randn(B, H, L, 24) for _ in range(4)]
+    for shape in [(L, L), (B, 1, L, L), (B, H, L, L), (B, 1, 1, L), (L, 1)]:
+        mask = torch.randn(shape, requires_grad=True)
+        ref = grads(q, k, v, mask, g, device="cpu", kernel=torch.nn.attention.SDPBackend.MATH)
+        res = grads(q, k, v, mask, g)
+        assert len(res) == 5
+        for a, e in zip(res, ref):
+            close(a, e, 1e-3)
+
+
+def test_backward_in_chunks():
+    """Large causal problems: the backward goes by blocks of query rows."""
+    q, k, v, g = [torch.randn(1, 6, 2100, 16) for _ in range(4)]
+    for a, e in zip(grads(q, k, v, None, g, causal=True), grads(q, k, v, None, g, causal=True, device="cpu")):
+        close(a, e, 2e-3)
+
+
+@pytest.mark.slow
+def test_backward_in_chunks_with_mask():
+    L = 8300  # more scores than one chunk holds
+    q, k, v, g = [torch.randn(1, 1, L, 8) for _ in range(4)]
+    mask = torch.randn(L, 1, requires_grad=True)
+    ref = grads(q, k, v, mask, g, device="cpu", kernel=torch.nn.attention.SDPBackend.MATH)
+    for a, e in zip(grads(q, k, v, mask, g), ref):
+        close(a, e, 2e-3)
+
+
+def test_backward_memory():
+    q, k, v = [torch.randn(1, 4, 4096, 16, device=D, requires_grad=True) for _ in range(3)]
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    g = torch.ones_like(out)
+    torch.webgpu.synchronize()
+    torch.webgpu.reset_peak_memory_stats()
+    base = torch.webgpu.memory_allocated()
+    out.backward(g)
+    torch.webgpu.synchronize()
+    assert torch.webgpu.max_memory_allocated() - base < 400 * 2**20  # all scores twice: 512 MiB
+
+
+@pytest.mark.slow
+def test_wide_heads_long_context():
+    """Head dims over 128 use the fused kernel once the scores get large."""
+    if torch.webgpu.get_device_properties()["max_compute_workgroup_storage_size"] < 32768:
+        pytest.skip("the kernel needs 32 KiB of shared memory at this head dim")
+    q, k, v = torch.randn(1, 4, 4200, 256), torch.randn(1, 4, 4200, 256), torch.randn(1, 4, 4200, 256)
+    out = F.scaled_dot_product_attention(q.to(D), k.to(D), v.to(D), is_causal=True)
+    close(out, F.scaled_dot_product_attention(q, k, v, is_causal=True), 5e-4)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
