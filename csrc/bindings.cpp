@@ -20,10 +20,11 @@ namespace torch_webgpu::ops
 
 namespace
 {
-    // Pipelines compiled through _wgsl_compile, indexed by id.
-    const std::vector<const torch_webgpu::core::Pipeline *> *&compiled_pipelines()
+    // Pipelines compiled through _wgsl_compile, indexed by id. (Leaked:
+    // Dawn objects must not be destroyed during static destruction.)
+    std::vector<torch_webgpu::core::PendingPipeline> *compiled_pipelines()
     {
-        static const std::vector<const torch_webgpu::core::Pipeline *> *p = nullptr;
+        static auto *p = new std::vector<torch_webgpu::core::PendingPipeline>;
         return p;
     }
 }
@@ -141,16 +142,14 @@ PYBIND11_MODULE(_C, m)
         "_wgsl_compile",
         [](const std::string &source, const std::string &label) -> int64_t
         {
-            static std::vector<const core::Pipeline *> pipelines;
             static std::unordered_map<std::string, int64_t> ids;
             auto it = ids.find(source);
             if (it != ids.end())
                 return it->second;
-            const auto &p = core::get_pipeline(source, label.c_str());
-            pipelines.push_back(&p);
+            auto &pipelines = *compiled_pipelines();
+            pipelines.emplace_back(source, label);
             const int64_t id = static_cast<int64_t>(pipelines.size() - 1);
             ids.emplace(source, id);
-            compiled_pipelines() = &pipelines;
             return id;
         },
         py::arg("source"), py::arg("label") = "inductor_wgsl");
@@ -248,7 +247,7 @@ PYBIND11_MODULE(_C, m)
             g.x = static_cast<uint32_t>(std::min<uint64_t>(nwg, maxd));
             g.y = static_cast<uint32_t>((nwg + g.x - 1) / g.x);
             TORCH_CHECK(g.y <= maxd, "_wgsl_run: launch too large");
-            core::launch(*(*pl)[id], bufs, words.data(), words.size() * 4, g);
+            core::launch((*pl)[id].get(), bufs, words.data(), words.size() * 4, g);
             return 0;
         },
         py::arg("id"), py::arg("tensors"), py::arg("params"), py::arg("xnumel"), py::arg("block"),
@@ -288,7 +287,7 @@ PYBIND11_MODULE(_C, m)
             g.z = std::get<2>(grid);
             if (words.empty())
                 words.push_back(0u);
-            core::launch(*(*pl)[id], bufs, words.data(), words.size() * 4, g);
+            core::launch((*pl)[id].get(), bufs, words.data(), words.size() * 4, g);
             return true;
         },
         py::arg("id"), py::arg("tensors"), py::arg("params") = std::vector<int64_t>{},
