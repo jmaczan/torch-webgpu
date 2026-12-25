@@ -537,3 +537,31 @@ def test_ahead_of_time_compilation_error(tmp_path):
     with pytest.raises(Exception, match="ahead of time.*torch.compile"):
         torch._inductor.aoti_compile_and_package(ep, package_path=str(tmp_path / "m.pt2"))
     torch.testing.assert_close(torch.compile(ep.module())(x), m(x))
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_accumulate_after_reduction(dynamic):
+    """A scatter fused behind a reduction over its own range adds once per
+    element, also when nothing in it depends on the position."""
+
+    def f(x, y):
+        x.copy_(y)
+        i = ((x - x.argmin(0, keepdim=True)) * 3).long().flatten().abs() % x.shape[0]
+        z = x.clone()
+        z.index_put_((i,), z[0].clone(), accumulate=True)
+        return z
+
+    x, y = torch.randn(8, 1), torch.tensor([1.03])
+    out = torch.compile(f, dynamic=dynamic)(x.to(D), y.to(D))
+    torch.testing.assert_close(out.cpu(), f(x, y))
+
+
+def test_conv_beside_linear_dynamic():
+    """The linear fusion passes skip products with symbolic sizes."""
+
+    def f(x):
+        y = F.conv1d(x.reshape(1, 1, -1), torch.ones(1, 1, 3, device=x.device), padding=1)
+        return y @ x.expand(x.shape[1], -1).mT
+
+    x = torch.randn(1, 9)
+    compare(f, x, dynamic=True)

@@ -1304,6 +1304,9 @@ class WGSLKernel(SIMDKernel):
         if guard:
             line = f"if ({guard}) {{ {line} }}"
         if self.inside_reduction:
+            # One store per element of the reduction range, also if neither
+            # index nor value reads the loop variable.
+            self._open_loop()
             self.compute.writeline(DeferredLine(name, line))
         else:
             self.stores.writeline(DeferredLine(name, line))
