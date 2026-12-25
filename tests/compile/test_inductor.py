@@ -495,3 +495,45 @@ def test_cat_of_narrowed_cat():
     """A concatenation branch never taken indexes with a negative constant."""
     compare(lambda x: (x.to(torch.bfloat16), torch.cat([torch.cat([x * 2, x + 1], -1).narrow(-1, 0, 1), x], -1)),
             torch.randn(64), tol=1e-2)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_dynamic_attention_compiles_once(masked):
+    """Choosing the attention kernel must not pin the sequence length."""
+
+    def f(a):
+        mask = torch.ones(a.shape[2], a.shape[2], dtype=torch.bool, device=a.device).tril() if masked else None
+        return F.scaled_dot_product_attention(a, a, a, attn_mask=mask, is_causal=not masked)
+
+    counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+    cf = torch.compile(f, backend=counter, dynamic=True)
+    for length in (9, 3, 17, 40, 2):
+        a = torch.randn(2, 4, length, 32)
+        torch.testing.assert_close(cf(a.to(D)).cpu(), f(a), atol=1e-4, rtol=1e-4)
+    assert counter.frame_count == 1
+
+
+def test_control_flow():
+    """Branches and loop bodies are compiled as subgraphs."""
+
+    def branch(a):
+        return torch.cond(a.sum() > 0, lambda t: t.softmax(0) * 2, lambda t: t - 1, (a,))
+
+    def loop(a):
+        i = torch.zeros((), dtype=torch.long, device=a.device)
+        return torch.while_loop(lambda i, t: i < 5, lambda i, t: (i + 1, t * 1.5 + i), (i, a))[1]
+
+    a = torch.randn(6, 4)
+    compare(branch, a.abs())
+    compare(branch, -a.abs())
+    compare(loop, a)
+
+
+def test_ahead_of_time_compilation_error(tmp_path):
+    """AOTInductor needs C++ launches; the error says what works instead."""
+    m = nn.Linear(4, 4).to(D)
+    x = torch.randn(2, 4, device=D)
+    ep = torch.export.export(m, (x,))
+    with pytest.raises(Exception, match="ahead of time.*torch.compile"):
+        torch._inductor.aoti_compile_and_package(ep, package_path=str(tmp_path / "m.pt2"))
+    torch.testing.assert_close(torch.compile(ep.module())(x), m(x))
