@@ -1,4 +1,5 @@
 #include "kernels/special.h"
+#include "kernels/special_registry.h"
 
 #include <c10/util/Exception.h>
 
@@ -10,7 +11,7 @@
 
 namespace torch_webgpu::kernels
 {
-    namespace
+    namespace special_detail
     {
         // Float literal, parenthesized so it can follow any operator.
         std::string lit(double v)
@@ -41,6 +42,11 @@ namespace torch_webgpu::kernels
             s << "    return 0.5 * (b0 - b2);\n}\n";
             return s.str();
         }
+    }
+
+    namespace
+    {
+        using namespace special_detail;
 
         // ------------------------------------------------ Chebyshev tables
         const std::vector<double> I0E_A = {
@@ -82,15 +88,9 @@ namespace torch_webgpu::kernels
         };
 
         // ------------------------------------------------- function bodies
-        struct Fn
-        {
-            std::vector<std::string> deps;
-            std::function<std::string()> source;
-        };
-
         const std::map<std::string, Fn> &registry()
         {
-            static const std::map<std::string, Fn> r = {
+            static const std::map<std::string, Fn> r = with_bessel_igamma({
                 {"lgamma_f", {{}, []
                               {
                                   // x > 0: shift to z >= 8 (exact product), then Stirling.
@@ -417,7 +417,7 @@ fn xlog1py_f(x: f32, y: f32) -> f32 {
 }
 )");
                                }}},
-            };
+            });
             return r;
         }
     }
