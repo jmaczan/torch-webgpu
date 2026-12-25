@@ -217,6 +217,23 @@ def test_half_precision(path, kind, dtype):
             torch.testing.assert_close(p.grad.float().cpu(), q.grad, atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.parametrize("create_graph", [False, True])
+@pytest.mark.parametrize("kind", KINDS)
+def test_backward_under_autocast(path, kind, create_graph):
+    """The gradients are float32 products there too."""
+    m, x = kind(6, 9).to("webgpu"), torch.randn(4, 5, 6, device="webgpu")
+
+    def f(inside):
+        with torch.autocast("webgpu", dtype=torch.bfloat16):
+            y = m(x)[0].float().sum()
+            if inside:
+                return torch.autograd.grad(y, list(m.parameters()), create_graph=create_graph)
+        return torch.autograd.grad(y, list(m.parameters()), create_graph=create_graph)
+    for a, b in zip(f(True), f(False)):
+        assert a.dtype == torch.float32
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+
 def test_no_grad_modes(path):
     m, x = nn.LSTM(6, 9).to("webgpu"), torch.randn(4, 5, 6, device="webgpu")
     y = m(x)[0]

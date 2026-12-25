@@ -57,6 +57,9 @@ namespace torch_webgpu::ops
         };
         int64_t gates_of(int64_t mode) { return mode == kLSTM ? 4 : mode == kGRU ? 3 : 1; }
         Tensor value(const OptTensor &t) { return t.has_value() ? *t : Tensor(); }
+        // The kernels compute in float32, also when backward runs under autocast.
+        using NoAutocast = c10::impl::ExcludeDispatchKeyGuard;
+        constexpr auto kAutocast = c10::DispatchKey::AutocastPrivateUse1;
         std::string str(int64_t v) { return std::to_string(v); }
 
         // TORCH_WEBGPU_RNN=composite|steps overrides the choice (tests, benchmarks).
@@ -382,6 +385,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         Layer rnn_layer(const Tensor &x, const Tensor &h0, const OptTensor &c0, const Tensor &w_ih, const Tensor &w_hh_, const OptTensor &b_ih_,
                         const OptTensor &b_hh_, IntArrayRef batch_sizes, int64_t mode, bool reverse, bool save)
         {
+            NoAutocast no_autocast(kAutocast);
             Steps st(x, batch_sizes);
             const int64_t H = h0.size(1), N = st.N;
             Cell cell(mode, H);
@@ -448,6 +452,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         LayerGrads rnn_layer_backward(const Tensor &x, const Tensor &w_ih, const Tensor &w_hh_, const Tensor &ws, const Tensor &pv, const OptTensor &gy_,
                                       const OptTensor &ghy_, const OptTensor &gcy_, IntArrayRef batch_sizes, int64_t mode, bool reverse, std::array<bool, 7> mask)
         {
+            NoAutocast no_autocast(kAutocast);
             Steps st(x, batch_sizes);
             const int64_t N = st.N, H = pv.size(1), B = st.B;
             Cell cell(mode, H);
@@ -608,6 +613,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
             static Vars backward(Ctx *ctx, const Vars &grads)
             {
+                NoAutocast no_autocast(kAutocast);
                 Vars out(10);
                 if (std::none_of(grads.begin(), grads.end(), [](const Tensor &g) { return g.defined(); }))
                     return out;
@@ -738,7 +744,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             // results have the dtype autocast would give them.
             constexpr auto dev = c10::DeviceType::PrivateUse1;
             const at::ScalarType dt = at::autocast::is_autocast_enabled(dev) ? at::autocast::get_autocast_dtype(dev) : a.input.scalar_type();
-            c10::impl::ExcludeDispatchKeyGuard no_autocast(c10::DispatchKey::AutocastPrivateUse1);
+            NoAutocast no_autocast(kAutocast);
             auto f32 = [](const Tensor &t)
             { return t.to(at::kFloat); };
 
