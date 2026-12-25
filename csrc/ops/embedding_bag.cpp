@@ -56,7 +56,7 @@ namespace torch_webgpu::ops
 
             Tensor output = at::zeros({B, D}, weight.options());
             Tensor bag_size = at::zeros({B}, lopt);
-            Tensor max_indices = mode == Max ? at::full({B, D}, -1, lopt) : at::zeros({B}, lopt);
+            Tensor max_indices = mode == Max ? at::full({B, D}, -1, lopt) : at::zeros({0}, lopt);
             if (n == 0 || B == 0)
                 return {output, at::zeros({n}, lopt), bag_size, max_indices};
 

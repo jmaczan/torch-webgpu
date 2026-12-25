@@ -662,7 +662,7 @@ namespace torch_webgpu::ops
         }
         Tensor adaptive_avg_pool2d_fn(const Tensor &self, c10::SymIntArrayRef out)
         {
-            return adaptive_avg_pool_nd(self, vec(out));
+            return adaptive_avg_pool_nd(self, vec(out)).contiguous(self.suggest_memory_format());
         }
         Tensor &adaptive_avg_pool2d_out_fn(const Tensor &self, c10::SymIntArrayRef out_size, Tensor &out)
         {
@@ -672,7 +672,7 @@ namespace torch_webgpu::ops
         }
         Tensor adaptive_avg_pool2d_backward_fn(const Tensor &grad, const Tensor &self)
         {
-            return adaptive_avg_pool_nd_backward(grad, self, 2);
+            return adaptive_avg_pool_nd_backward(grad, self, 2).contiguous(self.suggest_memory_format());
         }
         Tensor adaptive_avg_pool3d_fn(const Tensor &self, c10::SymIntArrayRef out)
         {

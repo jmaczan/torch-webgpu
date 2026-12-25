@@ -280,20 +280,32 @@ class WGSLExprPrinter(ExprPrinter):
         return f"(({self.doprint(a)}) / ({self.doprint(b)}))"
 
     def _print_FloorToInt(self, expr: sympy.Expr) -> str:
-        return f"i32(floor({self.doprint(expr.args[0])}))"
+        return f"i32(floor(near_int({self.doprint(expr.args[0])})))"
 
     _print_floor = _print_FloorToInt
 
     def _print_CeilToInt(self, expr: sympy.Expr) -> str:
-        return f"i32(ceil({self.doprint(expr.args[0])}))"
+        return f"i32(ceil(near_int({self.doprint(expr.args[0])})))"
 
     _print_ceiling = _print_CeilToInt
 
     def _print_TruncToInt(self, expr: sympy.Expr) -> str:
-        return f"i32(trunc({self.doprint(expr.args[0])}))"
+        return f"i32(trunc(near_int({self.doprint(expr.args[0])})))"
 
     def _print_RoundToInt(self, expr: sympy.Expr) -> str:
-        return f"i32(round_half_even({self.doprint(expr.args[0])}))"
+        return f"i32(round_half_even(near_int({self.doprint(expr.args[0])})))"
+
+    # Functions of shape arithmetic, e.g. int(math.sqrt(x.shape[1])).
+    def _print_unary(self, expr: sympy.Expr) -> str:
+        name = type(expr).__name__.removeprefix("OpaqueUnaryFn_")
+        if name in ("asin", "cos", "sin", "tan", "tanh"):
+            name += "_f"  # more accurate than the driver"s
+        return f"{name}(f32({self._print(expr.args[0])}))"
+
+    _print_OpaqueUnaryFn_sqrt = _print_OpaqueUnaryFn_exp = _print_OpaqueUnaryFn_log = _print_OpaqueUnaryFn_log2 = _print_unary
+    _print_OpaqueUnaryFn_sin = _print_OpaqueUnaryFn_cos = _print_OpaqueUnaryFn_tan = _print_unary
+    _print_OpaqueUnaryFn_sinh = _print_OpaqueUnaryFn_cosh = _print_OpaqueUnaryFn_tanh = _print_unary
+    _print_OpaqueUnaryFn_asin = _print_OpaqueUnaryFn_acos = _print_OpaqueUnaryFn_atan = _print_unary
 
     def _print_Float(self, expr: sympy.Expr) -> str:
         if expr.is_integer:
@@ -471,6 +483,10 @@ class WGSLOverrides(OpOverrides):
         # record the result as int32 or int64, so make the variable's dtype
         # explicit and convert.
         s = V.kernel.index_to_str(V.kernel.prepare_indexing(expr))
+        if dtype.is_floating_point and not getattr(expr, "is_integer", True):
+            # Not an index but a number computed from sizes, e.g. 1 / x.shape[0].
+            var = V.kernel.cse.generate(V.kernel.compute, f"f32({s})", dtype=torch.float32)
+            return ops.to_dtype(var, dtype)
         var = V.kernel.cse.generate(
             V.kernel.compute, f"i32({s})", bounds=get_bounds_index_expr(expr), dtype=torch.int32
         )

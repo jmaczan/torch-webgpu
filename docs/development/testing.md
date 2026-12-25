@@ -60,6 +60,21 @@ python scripts/op_coverage.py --missing                 # aten ops without a web
 python scripts/model_survey.py --compile bert llama     # tiny random models vs CPU (no names: all; --shard 0/6 to split)
 ```
 
+The survey reaches more architectures with the configs and inputs of
+transformers' own tests, from a source checkout of the installed version
+(`--heads 1`: only the first class of each architecture):
+
+```bash
+git clone --depth 1 --branch v5.22.1 https://github.com/huggingface/transformers /tmp/hf
+ln -s "$(python -c 'import transformers, os; print(os.path.dirname(transformers.__file__))')" /tmp/hf/src/transformers  # after removing the checkout's own
+pip install parameterized pillow
+python scripts/model_survey.py --testers /tmp/hf --shard 0/8
+python scripts/model_survey.py --testers /tmp/hf --heads 1 --compile --shard 0/24
+```
+
+Mismatches are checked again against float64 on the CPU, and compiled ones
+against Inductor on the CPU, before they are reported.
+
 ## Performance
 
 `benchmarks/suite.py` measures kernels (GEMM, decode GEMVs, convolution,

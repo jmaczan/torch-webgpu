@@ -152,7 +152,8 @@ def run(model, inputs, backward, seed=0):
     grads = []
     if backward and fl:
         sum(t.float().square().mean() for t in fl).backward()
-        grads = [p.grad.detach().cpu() for p in model.parameters() if p.grad is not None]
+        # (compiled graphs give unused parameters a zero gradient, not None)
+        grads = [torch.zeros(p.shape) if p.grad is None else p.grad.detach().cpu() for p in model.parameters()]
     return [t.detach().cpu() for t in out], grads
 
 
@@ -308,11 +309,18 @@ def survey(name, builders, do_compile):
         r["fallback"] = sorted(set(torch_webgpu._C._fallback_ops()) - before)
         if do_compile:
             stage = "compile"
+            dev = copy.deepcopy(model).to("webgpu")  # (some models cache tensors of the eager run)
             dev.forward = torch.compile(dev.forward)
             out, grads = run(dev, din, True)
             r["c_err"], r["c_grad_err"] = worst(out, ref, ties), worst(grads, gref)
             if limit(r["c_err"], r["c_grad_err"]):
                 r["c_err"], r["c_grad_err"] = confirm(model, inputs, out, grads)
+            if limit(r["c_err"], r["c_grad_err"]):  # Inductor itself, on the CPU
+                cpu = copy.deepcopy(model)
+                cpu.forward = torch.compile(cpu.forward)
+                cref, cgref = run(cpu, inputs, True)
+                r["c_err"], r["c_grad_err"] = worst(out, cref, ties), worst(grads, cgref)
+                r["note"] = "compiled: compared with Inductor on the CPU"
         bad = limit(r["err"], r["grad_err"]) or limit(r.get("c_err", 0), r.get("c_grad_err", 0))
         r["status"] = "mismatch" if bad else "ok"
     except Timeout:

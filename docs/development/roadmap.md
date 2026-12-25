@@ -32,8 +32,10 @@ Phases: (1) completeness and correctness, (2) per-op performance,
 - Models: `scripts/model_survey.py` builds a tiny random version of every
   transformers architecture and compares outputs and gradients with the CPU,
   eager and compiled. All of the ~320 that run on the CPU with a shrunken
-  config match (Dec 2026); the rest need inputs or packages the script does
-  not provide. Every `torch.nn` module is checked the same way.
+  config match (Dec 2026). With `--testers` it uses the tiny configs of
+  transformers' own tests instead: of 1563 model classes (501
+  architectures) all that can be compared match, eager; one class per
+  architecture is also checked compiled. Every `torch.nn` module is checked the same way.
 - Recurrent cells (LSTM, GRU), CTC loss, gamma / Dirichlet / Poisson
   sampling and matrix_exp are native.
 - CI: `tests.yml` runs PyTorch 2.16 (Vulkan, OpenGL ES) and 2.15 (Vulkan) on
@@ -79,7 +81,8 @@ Phases: (1) completeness and correctness, (2) per-op performance,
 5. **Eager completeness gaps** (currently CPU fallback): eigh, SVD (one-
    sided Jacobi with a dispatch per round was tried: 3-10x slower than via
    the CPU for single matrices), eig, lstsq, LDL; complex linalg, cumsum / cumprod and
-   scatter; segment_reduce, binomial sampling, quantization, sparse. `python scripts/op_coverage.py --missing` lists all.
+   scatter; segment_reduce, binomial sampling, quantization; of the sparse operators,
+   softmax, `sum` over CSR dimensions and the gradient of `sum`. `python scripts/op_coverage.py --missing` lists all.
    LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the
    CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel
    shader is ~2/3 of it: one workgroup, so a wider split needs

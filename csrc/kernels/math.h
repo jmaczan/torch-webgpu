@@ -315,6 +315,9 @@ fn logaddexp2_f(a: f32, b: f32) -> f32 {
 }
 
 fn round_half_even(x: f32) -> f32 { return round(x); }
+// Quotients of sizes that are integers can miss them by the rounding of an
+// f32 division, which floor, ceil and trunc would turn into an error of 1.
+fn near_int(x: f32) -> f32 { let r = round(x); return select(x, r, abs(x - r) <= 3e-7 * abs(x)); }
 
 fn gelu_erf(x: f32) -> f32 { return 0.5 * x * (1.0 + erf_f(x * 0.7071067811865476)); }
 fn gelu_tanh(x: f32) -> f32 {
