@@ -783,9 +783,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const Tensor to = row.unsqueeze(1).expand_as(products);
             out.scatter_reduce_(0, to, products, reduce, /*include_self=*/false);
             const Tensor selected = products.eq(out.index_select(0, row)).logical_or_(products.isnan());
-            const Tensor entry = at::arange(nnz, arg.options()).unsqueeze(1);
-            arg.scatter_reduce_(0, to, at::where(selected, entry, at::scalar_tensor(nnz, arg.options())), "amin");
-            return {out, arg};
+            const auto i32 = arg.options().dtype(at::kInt); // (has a native scatter minimum)
+            const Tensor entry = at::arange(nnz, i32).unsqueeze(1), first = at::full(out.sizes(), nnz, i32);
+            first.scatter_reduce_(0, to, at::where(selected, entry, at::scalar_tensor(nnz, i32)), "amin");
+            return {out, first.to(at::kLong)};
         }
         std::tuple<Tensor, Tensor> mm_reduce_backward_fn(const Tensor &self, const Tensor &grad, const Tensor &other, std::string_view reduce,
                                                          const Tensor &arg, std::array<bool, 2> mask)
