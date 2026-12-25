@@ -1,4 +1,4 @@
-// segment_reduce, fake quantization and out= variants of reductions: composed
+// segment_reduce and out= variants of reductions: composed
 // from operators with kernels.
 
 #include <ATen/ATen.h>
@@ -119,39 +119,6 @@ namespace torch_webgpu::ops
             return r.view(data.sizes()).to(data.scalar_type());
         }
 
-        // --------------------------------------------- fake quantization
-        // (rounded to the grid and back, within the quantized range)
-        std::tuple<Tensor, Tensor> fake_quantize(const Tensor &self, const Tensor &scale, const Tensor &zero_point, int64_t lo, int64_t hi)
-        {
-            TORCH_CHECK(lo <= hi, "`quant_min` should be less than or equal to `quant_max`.");
-            const Tensor x = self.to(at::kFloat), s = scale.to(at::kFloat), z = zero_point.to(at::kFloat);
-            const Tensor q = (x * s.reciprocal()).round().add_(z);
-            return {q.clamp(lo, hi).sub_(z).mul_(s).to(self.scalar_type()), q.ge(lo).logical_and_(q.le(hi))};
-        }
-        std::tuple<Tensor, Tensor> fake_quantize_tensor_fn(const Tensor &self, double scale, int64_t zero_point, int64_t lo, int64_t hi)
-        {
-            TORCH_CHECK(zero_point >= lo && zero_point <= hi, "`zero_point` must be between `quant_min` and `quant_max`.");
-            const auto o = self.options().dtype(at::kFloat);
-            return fake_quantize(self, at::scalar_tensor(scale, o), at::scalar_tensor(zero_point, o), lo, hi);
-        }
-        std::tuple<Tensor, Tensor> fake_quantize_qparams_fn(const Tensor &self, const Tensor &scale, const Tensor &zero_point, const Tensor &enabled,
-                                                            int64_t lo, int64_t hi)
-        {
-            auto [out, mask] = fake_quantize(self, scale.reshape({-1})[0], zero_point.reshape({-1})[0], lo, hi);
-            const Tensor off = enabled.reshape({-1})[0].eq(0);
-            return {at::where(off, self, out), mask.logical_or(off)};
-        }
-        std::tuple<Tensor, Tensor> fake_quantize_channel_fn(const Tensor &self, const Tensor &scale, const Tensor &zero_point, int64_t axis,
-                                                            int64_t lo, int64_t hi)
-        {
-            TORCH_CHECK(axis >= 0 && axis < self.dim(), "`axis` must be between 0 and number of dimensions of input");
-            TORCH_CHECK(scale.dim() == 1 && zero_point.dim() == 1 && scale.numel() == zero_point.numel() && scale.numel() == self.size(axis),
-                        "dimensions of scale and zero-point are not consistent with input tensor");
-            std::vector<int64_t> shape(self.dim(), 1);
-            shape[axis] = -1;
-            return fake_quantize(self, scale.view(shape), zero_point.view(shape), lo, hi);
-        }
-
         // ------------------------------------------- out= of reductions
         Tensor &into(const Tensor &r, Tensor &out)
         {
@@ -194,9 +161,6 @@ namespace torch_webgpu::ops
     {
         m.impl("segment_reduce", TORCH_FN(segment_reduce_fn));
         m.impl("_segment_reduce_backward", TORCH_FN(segment_reduce_backward_fn));
-        m.impl("fake_quantize_per_tensor_affine_cachemask", TORCH_FN(fake_quantize_tensor_fn));
-        m.impl("_fake_quantize_per_tensor_affine_cachemask_tensor_qparams", TORCH_FN(fake_quantize_qparams_fn));
-        m.impl("fake_quantize_per_channel_affine_cachemask", TORCH_FN(fake_quantize_channel_fn));
         m.impl("all.out", TORCH_FN(all_dim_out));
         m.impl("any.out", TORCH_FN(any_dim_out));
         m.impl("all.all_out", TORCH_FN(all_out));
