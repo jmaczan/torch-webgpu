@@ -19,8 +19,32 @@ if sys.platform == "win32":
             os.add_dll_directory(_libs_dir)
         os.environ["PATH"] = _libs_dir + os.pathsep + os.environ.get("PATH", "")
 
+
+def _check_torch_version() -> None:
+    # The extension fails to load (undefined symbols), or worse, with a
+    # PyTorch other than the one it was compiled against.
+    try:
+        from ._build_info import TORCH_MINOR
+    except ImportError:
+        return
+    if ".".join(torch.__version__.split(".")[:2]) != TORCH_MINOR:
+        raise ImportError(
+            f"this build of torch_webgpu needs PyTorch {TORCH_MINOR}.x, but PyTorch {torch.__version__} is installed. "
+            f'Run `pip install "torch=={TORCH_MINOR}.*"`, or rebuild torch_webgpu from source.'
+        )
+
+
+_check_torch_version()
+
 from . import _C  # noqa: E402
 from . import webgpu  # noqa: E402
+
+try:
+    from importlib.metadata import version as _version
+
+    __version__ = _version("torch-webgpu")
+except Exception:  # noqa: BLE001 - running from a source tree
+    __version__ = "0+unknown"
 
 if torch._C._get_privateuse1_backend_name() != "webgpu":
     torch.utils.rename_privateuse1_backend("webgpu")

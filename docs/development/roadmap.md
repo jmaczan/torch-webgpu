@@ -29,9 +29,10 @@ Phases: (1) completeness and correctness, (2) per-op performance,
   decode attention.
 - Tests: OpInfo eager / gradients / compiled, compiler fuzzer, targeted op
   suites, runtime, e2e models, C++ gtests; GPU profiler; `benchmarks/suite.py`.
-- CI (`.github/workflows/tests.yml`): green on both matrix entries. Wheels:
-  Linux Dawn now builds like the tests job; auditwheel repair (Linux) still
-  failed once, its output is now annotated.
+- CI: `tests.yml` runs PyTorch 2.16 (Vulkan, OpenGL ES) and 2.15 (Vulkan) on
+  software GPUs; `build-wheels.yml` builds Python 3.11-3.14 wheels for one
+  pinned PyTorch version (`TORCH_VERSION` there; a wheel only works with the
+  minor version it was built for) and trains a small model with each.
 - Fused optimizers and GradScaler; Bessel, Airy, orthogonal polynomial and
   incomplete gamma functions; complex64 math and matrix products; FFTs of
   any length (`csrc/kernels/fft.cpp`); Cholesky, LU, QR, triangular

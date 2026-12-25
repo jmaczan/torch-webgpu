@@ -18,12 +18,13 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = [
-    "torch>=2.0.0",
-    "numpy",
-]
+# Set by setup.py: a build only works with the PyTorch minor version it was
+# compiled against.
+dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 docs = ["mkdocs", "mkdocs-material"]
@@ -36,7 +37,7 @@ Repository = "https://github.com/jmaczan/torch-webgpu"
 Issues = "https://github.com/jmaczan/torch-webgpu/issues"
 
 [build-system]
-requires = ["setuptools", "wheel", "torch", "numpy"]
+requires = ["setuptools", "wheel", "torch>=2.15,<2.17", "numpy"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

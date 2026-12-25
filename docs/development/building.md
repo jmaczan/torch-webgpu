@@ -5,8 +5,9 @@ This guide explains how to build torch-webgpu from source.
 ## Prerequisites
 
 - Python 3.10+
-- CMake 3.16+
-- C++17 compatible compiler
+- CMake 3.29+
+- C++20 compatible compiler (clang for Dawn: recent GCC rejects parts of Tint)
+- PyTorch 2.15 or 2.16
 - Git
 
 ### Platform-Specific

@@ -264,3 +264,6 @@ gflops_benchmark.png
 bench_summary.json
 dawn/
 dawn-install/
+
+# Written by setup.py
+python/torch_webgpu/_build_info.py

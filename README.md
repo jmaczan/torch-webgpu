@@ -77,17 +77,19 @@ print(prof.table())
   device properties, a GPU kernel profiler), like `torch.cuda`.
 - **Ops**: native WGSL kernels for elementwise math (incl. special functions), reductions and scans,
   matmul, convolutions, pooling, normalization, indexing / scatter / gather, sorting, random sampling,
-  losses, upsampling, padding, grid sampling, embedding bags, histograms and more. Every op in PyTorch's
+  losses, upsampling, padding, grid sampling, embedding bags, histograms, FFTs, linear solves and
+  factorizations (Cholesky, LU, QR), fused optimizers and more. Every op in PyTorch's
   OpInfo database is checked against the CPU, forward and backward.
-- **Dtypes**: float32, float16, bfloat16, int64 (exact, emulated), int32, int16, int8, uint8, bool.
+- **Dtypes**: float32, float16, bfloat16, complex64, int64 (exact, emulated), int32, int16, int8,
+  uint8, bool.
   Half types compute in float32 (like CUDA's "opmath").
 - **Autograd, `torch.autocast(device_type="webgpu")`, `torch.save` / `load`, pickling**, weight tying.
 - **CPU fallback** for anything without a native kernel (it warns once per op; see below).
 
 ### Differences from CPU / CUDA
 
-- **No float64 / complex compute**: WebGPU hardware has no float64. Such tensors can live on the device,
-  but ops on them run on the CPU (with a warning saying so). Use float32.
+- **No float64 / complex128 compute**: WebGPU hardware has no float64. Such tensors can live on the
+  device, but ops on them run on the CPU (with a warning saying so). Use float32 / complex64.
 - **Float32 denormals flush to zero** (as on most GPUs).
 - Results agree with the CPU to float32 precision, not bit for bit (different summation orders, etc.).
 
@@ -119,6 +121,9 @@ minimum limits (`TORCH_WEBGPU_LIMITS=default`) and on Dawn's OpenGL / OpenGL ES 
 ```bash
 pip install torch-webgpu
 ```
+
+Each release is built for one PyTorch minor version, which pip installs along with it. The source
+builds with, and is tested against, PyTorch 2.15 and 2.16.
 
 ## Development
 

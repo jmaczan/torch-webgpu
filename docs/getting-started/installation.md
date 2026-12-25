@@ -15,7 +15,8 @@ Supported platforms:
 ## Requirements
 
 - Python 3.10 or higher
-- PyTorch 2.0 or higher
+- PyTorch: each release is built for one minor version, which pip installs with it. From source, 2.15 and
+  2.16 are supported and tested.
 
 ## Verify Installation
 
