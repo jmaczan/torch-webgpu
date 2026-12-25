@@ -454,25 +454,34 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             const auto opts = at::TensorOptions(at::kFloat).device(x.device());
             const Tensor w_hh = w_hh_.contiguous(), gy = value(gy_), ghy = value(ghy_), gcy = value(gcy_);
 
-            Tensor d = at::empty({N, cell.G * H}, opts), dr = mode == kGRU ? at::empty_like(d) : d, c;
+            // (Tensors in one buffer share a binding: a stage has only 8.)
+            Tensor both = at::empty({mode == kGRU ? 2 * N : N, cell.G * H}, opts), d = both.narrow(0, 0, N), dr = both.narrow(0, both.size(0) - N, N), c, gh;
             std::vector<kernels::Operand> ops = {{cell.pack(w_hh, true), "w", cell.type(), false}, {ws, "ws", cell.type(), false}, {d, "d", "f32", true}};
             if (mode == kLSTM || mode == kGRU)
                 ops.push_back({pv, "pv", "f32", false});
             if (mode == kGRU)
                 ops.push_back({dr, "dr", "f32", true});
+            const bool with_hy = ghy.defined() && mode != kGRU;
+            if (with_hy)
+                gh = ghy;
             if (cell.has_carry())
             {
                 // LSTM: the gradient of c. GRU: the part of h's gradient that
                 // bypasses the gates, which can start with hy's.
                 const Tensor &init = mode == kLSTM ? gcy : ghy;
                 c = init.defined() ? init.clone(at::MemoryFormat::Contiguous) : at::zeros({B, H}, opts);
+                if (with_hy)
+                {
+                    Tensor t = at::cat({c, ghy});
+                    c = t.narrow(0, 0, B);
+                    gh = t.narrow(0, B, B);
+                }
                 ops.push_back({c, "c", "f32", true});
             }
-            const bool with_hy = ghy.defined() && mode != kGRU;
             if (gy.defined())
                 ops.push_back({gy.reshape({N, H}), "gy", "f32", false});
             if (with_hy)
-                ops.push_back({ghy, "gh", "f32", false});
+                ops.push_back({gh, "gh", "f32", false});
             const std::string body = std::string("var dh = a") + (gy.defined() ? " + gy_ld(row, j, 0u)" : "") + ";\n" +
                                      (with_hy ? "if (start) { dh += gh_ld(b, j, 0u); }\n" : "") + cell.backward();
             const std::string flags = std::string(gy.defined() ? "y" : "") + (with_hy ? "h" : "");
@@ -720,7 +729,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             }
             // Gates of all steps are bound at once.
             const uint64_t N = a.input.numel() / a.input.size(-1);
-            return N * std::max<uint64_t>(G == 1 ? 1 : 4, 2) * H * 4 <= core::max_binding_size() && uint64_t(H) * H * 16 <= core::max_binding_size();
+            return N * (mode == kGRU ? 6 : 4) * H * 4 <= core::max_binding_size() && uint64_t(H) * H * 16 <= core::max_binding_size();
         }
 
         std::array<Tensor, 3> run_layers(const Args &a, int64_t mode)
