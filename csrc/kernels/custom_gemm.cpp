@@ -4,6 +4,7 @@
 #include "core/context.h"
 #include "core/kernel.h"
 #include "kernels/iter_layout.h"
+#include "kernels/matmul.h"
 #include "kernels/wgsl.h"
 
 #include <c10/util/Exception.h>
@@ -80,49 +81,20 @@ namespace torch_webgpu::kernels
                 s << "fn load_b(z: u32, k: u32, n: u32) -> f32 {\n" << g.load_b << "\n}\n";
                 if (!split)
                     s << "fn store_c(z: u32, m: u32, n: u32, v: f32) {\n" << g.store << "\n}\n";
-                s << "var<workgroup> As: array<array<f32, " << BM << ">, " << BK << ">;\n"
-                  << "var<workgroup> Bs: array<array<f32, " << BN << ">, " << BK << ">;\n"
+                const GemmTile tile{BM, BN, BK};
+                s << gemm_tile_decls(tile, "f32")
                   << "@compute @workgroup_size(16, 16, 1)\n"
                   << "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
                   << "    let tx = lid.x;\n    let ty = lid.y;\n    let tid = ty * 16u + tx;\n"
                   << "    let z = wid.z % P.Z;\n    let sl = wid.z / P.Z;\n"
                   << "    let kbeg = sl * P.kc;\n    let kend = min(P.K, kbeg + P.kc);\n"
                   << "    let m0 = wid.y * " << BM << "u;\n    let n0 = wid.x * " << BN << "u;\n"
-                  << "    var acc: array<array<f32, 4>, 4>;\n"
-                  << "    for (var k0 = kbeg; k0 < kend; k0 += " << BK << "u) {\n"
-                  << "        for (var l = 0u; l < 4u; l++) {\n"
-                  << "            let idx = tid + l * 256u;\n";
-                if (g.a_k_fast)
-                    s << "            let ar = idx / " << BK << "u;\n            let ac = idx % " << BK << "u;\n";
-                else
-                    s << "            let ar = idx % " << BM << "u;\n            let ac = idx / " << BM << "u;\n";
-                s << "            let gm = m0 + ar;\n            let gk = k0 + ac;\n"
-                  << "            var av = 0.0;\n"
-                  << "            if (gm < P.M && gk < kend) { av = load_a(z, gm, gk); }\n"
-                  << "            As[ac][ar] = av;\n";
-                if (g.b_n_fast)
-                    s << "            let br = idx / " << BN << "u;\n            let bc = idx % " << BN << "u;\n";
-                else
-                    s << "            let br = idx % " << BK << "u;\n            let bc = idx / " << BK << "u;\n";
-                s << "            let gk2 = k0 + br;\n            let gn = n0 + bc;\n"
-                  << "            var bv = 0.0;\n"
-                  << "            if (gk2 < kend && gn < P.N) { bv = load_b(z, gk2, gn); }\n"
-                  << "            Bs[br][bc] = bv;\n"
-                  << "        }\n"
-                  << "        workgroupBarrier();\n"
-                  << "        for (var kk = 0u; kk < " << BK << "u; kk++) {\n"
-                  << "            var a4: array<f32, 4>;\n            var b4: array<f32, 4>;\n"
-                  << "            for (var i = 0u; i < 4u; i++) { a4[i] = As[kk][ty + 16u * i]; }\n"
-                  << "            for (var j = 0u; j < 4u; j++) { b4[j] = Bs[kk][tx + 16u * j]; }\n"
-                  << "            for (var i = 0u; i < 4u; i++) { for (var j = 0u; j < 4u; j++) { acc[i][j] += a4[i] * b4[j]; } }\n"
-                  << "        }\n"
-                  << "        workgroupBarrier();\n"
-                  << "    }\n"
+                  << gemm_tile_loop(tile, "f32", "load_a(z, ", "load_b(z, ", g.a_k_fast, g.b_n_fast)
                   << "    for (var i = 0u; i < 4u; i++) {\n"
-                  << "        let gm = m0 + ty + 16u * i;\n"
+                  << "        let gm = m0 + 4u * ty + i;\n"
                   << "        if (gm >= P.M) { continue; }\n"
                   << "        for (var j = 0u; j < 4u; j++) {\n"
-                  << "            let gn = n0 + tx + 16u * j;\n"
+                  << "            let gn = n0 + 4u * tx + j;\n"
                   << "            if (gn >= P.N) { continue; }\n";
                 if (split)
                     s << "            st_partial(((sl * P.Z + z) * P.M + gm) * P.N + gn, acc[i][j]);\n";

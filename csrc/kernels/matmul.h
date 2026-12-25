@@ -7,10 +7,30 @@
 // dtypes and i32 for integral ones.
 
 #include <ATen/ATen.h>
+
+#include <string>
 #include <c10/core/Scalar.h>
 
 namespace torch_webgpu::kernels
 {
+    // The tiled GEMM's inner loops, shared by matmul and custom_gemm. A
+    // 16 x 16 workgroup computes a bm x bn output tile (multiples of 64), bk
+    // values of k at a time; thread (tx, ty) owns rows m0 + ty * bm / 16 + i
+    // and columns n0 + tx * bn / 16 + j. Its operands for one k are whole
+    // vec4s in shared memory: a quarter of the loads of a scalar layout, and
+    // shared-memory loads bound the kernel.
+    struct GemmTile
+    {
+        int bm, bn, bk;
+    };
+    // Module-scope declarations (shared memory) for element type T.
+    std::string gemm_tile_decls(const GemmTile &t, const char *T);
+    // Statements accumulating the tile over k in [kbeg, kend) into
+    // `acc[i][j]`; expects tx, ty, tid, m0, n0, kbeg, kend, P.M and P.N.
+    // `la` / `lw` are the starts of calls completed with "m, k)" / "k, n)".
+    std::string gemm_tile_loop(const GemmTile &t, const char *T, const std::string &la, const std::string &lw,
+                               bool a_k_fast, bool w_n_fast);
+
     // 3-D operands. `bias` may be undefined (then beta is ignored).
     void run_matmul(const at::Tensor &a, const at::Tensor &w, const at::Tensor &out, const at::Tensor &bias,
                     const c10::Scalar &beta, const c10::Scalar &alpha);

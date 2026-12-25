@@ -51,3 +51,25 @@ def test_mm_incompatible_shapes():
 
     with pytest.raises(RuntimeError):
         torch.mm(a, b)
+
+
+# (B, M, K, N) around the GEMM's 64 x 64 and 128 x 64 tiles (the larger one
+# from 256 workgroups on) and its k steps of 16.
+TILE_SHAPES = [(1, 17, 16, 65), (1, 63, 17, 129), (1, 65, 33, 63), (3, 130, 15, 66),
+               (1, 2049, 18, 1030), (1, 1025, 31, 2047), (40, 256, 20, 250), (1, 2, 1, 700)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("shape", TILE_SHAPES, ids=str)
+@pytest.mark.parametrize("transposed", [False, True])
+def test_mm_tile_shapes(shape, transposed, dtype):
+    B, M, K, N = shape
+    a, w = torch.randn(B, M, K).to(dtype), torch.randn(B, K, N).to(dtype)
+    if transposed:  # the other memory order of both operands
+        a, w = a.mT.contiguous().mT, w.mT.contiguous().mT
+    # an infinite element must only reach its own row / column
+    a[0, M - 1, K - 1] = float("inf")
+    out = (a.to("webgpu") @ w.to("webgpu")).cpu().float()
+    expected = a.float() @ w.float()
+    tol = {torch.float32: 1e-4, torch.bfloat16: 3e-2, torch.float16: 3e-3}[dtype]
+    torch.testing.assert_close(out, expected, atol=tol, rtol=tol, equal_nan=True)

@@ -18,19 +18,14 @@ namespace torch_webgpu::kernels
 {
     namespace
     {
-        // Default tile (also used for split-K grids); large problems use
-        // 128x128 tiles with 8x8 outputs per thread (more reuse per load).
+        // 64 x 64 tiles; 128 x 64 (more reuse per load) while that still
+        // gives enough full workgroups to keep the GPU busy.
         constexpr int BM = 64, BN = 64, BK = 16;
-        struct Tile
+        GemmTile pick_tile(int64_t B, int64_t M, int64_t N)
         {
-            int bm, bn, bk;
-        };
-        Tile pick_tile(int64_t M, int64_t N)
-        {
-            // Big tiles only while they still give enough workgroups to fill
-            // the GPU (a few per compute unit).
-            if (((M + 127) / 128) * ((N + 127) / 128) >= 256)
-                return {128, 128, 8};
+            const bool full = (M + 127) / 128 * 128 * 4 <= (M + 63) / 64 * 64 * 5; // few padding rows
+            if (full && B * (M / 128) * ((N + 63) / 64) >= 256)
+                return {128, 64, 16};
             return {BM, BN, BK};
         }
 
@@ -40,6 +35,70 @@ namespace torch_webgpu::kernels
                         ") exceeds 32-bit indexing");
             return static_cast<uint32_t>(v);
         }
+    }
+
+    std::string gemm_tile_decls(const GemmTile &t, const char *T)
+    {
+        std::ostringstream s;
+        s << "var<workgroup> As: array<vec4<" << T << ">, " << t.bm / 4 * t.bk << ">;\n"  // [k][row quad]
+          << "var<workgroup> Ws: array<vec4<" << T << ">, " << t.bn / 4 * t.bk << ">;\n"; // [k][column quad]
+        return s.str();
+    }
+
+    std::string gemm_tile_loop(const GemmTile &t, const char *T, const std::string &la, const std::string &lw,
+                               bool a_k_fast, bool w_n_fast)
+    {
+        TORCH_INTERNAL_ASSERT(t.bm % 64 == 0 && t.bn % 64 == 0);
+        const int tm = t.bm / 16, tn = t.bn / 16;
+        const std::string V = std::string("vec4<") + T + ">";
+        std::ostringstream s;
+        for (int i = 0; i < tm; ++i)
+            for (int j = 0; j < tn / 4; ++j)
+                s << "    var acc" << i << "_" << j << " = " << V << "(" << T << "(0));\n";
+        s << "    for (var k0 = kbeg; k0 < kend; k0 += " << t.bk << "u) {\n";
+        // Tile loads: every thread loads whole vec4s (`quads` of them per
+        // k), consecutive threads reading along the contiguous dimension.
+        auto load = [&](const char *dst, int quads, bool k_fast, const char *g0, const char *lim, auto &&elem)
+        {
+            for (int l = 0; l * 256 < quads * t.bk; ++l)
+            {
+                s << "        {\n            let e = tid + " << l * 256 << "u;\n";
+                if (k_fast)
+                    s << "            let kk = e % " << t.bk << "u;\n            let r = e / " << t.bk << "u;\n";
+                else
+                    s << "            let r = e % " << quads << "u;\n            let kk = e / " << quads << "u;\n";
+                // Branch-free (clamped index, then select), so that the
+                // four loads overlap.
+                s << "            let gk = min(k0 + kk, kend - 1u);\n            let g = " << g0 << " + 4u * r;\n"
+                  << "            let v = select(" << V << "(" << T << "(0)), " << V << "(";
+                for (int c = 0; c < 4; ++c)
+                    s << (c ? ", " : "") << elem("min(g + " + std::to_string(c) + "u, " + lim + " - 1u)");
+                s << "), vec4<bool>(k0 + kk < kend) & vec4<bool>(g < " << lim << ", g + 1u < " << lim << ", g + 2u < " << lim
+                  << ", g + 3u < " << lim << "));\n            ";
+                if ((l + 1) * 256 > quads * t.bk)
+                    s << "if (e < " << quads * t.bk << "u) ";
+                s << "{ " << dst << "[kk * " << quads << "u + r] = v; }\n        }\n";
+            }
+        };
+        load("As", t.bm / 4, a_k_fast, "m0", "P.M", [&](const std::string &g) { return la + g + ", gk)"; });
+        load("Ws", t.bn / 4, !w_n_fast, "n0", "P.N", [&](const std::string &g) { return lw + "gk, " + g + ")"; });
+        s << "        workgroupBarrier();\n"
+             "        for (var kk = 0u; kk < " << t.bk << "u; kk++) {\n";
+        for (int i = 0; i < tm / 4; ++i)
+            s << "            let a" << i << " = As[kk * " << t.bm / 4 << "u + ty * " << tm / 4 << "u + " << i << "u];\n";
+        for (int j = 0; j < tn / 4; ++j)
+            s << "            let w" << j << " = Ws[kk * " << t.bn / 4 << "u + tx * " << tn / 4 << "u + " << j << "u];\n";
+        for (int i = 0; i < tm; ++i)
+            for (int j = 0; j < tn / 4; ++j)
+                s << "            acc" << i << "_" << j << " += a" << i / 4 << "[" << i % 4 << "] * w" << j << ";\n";
+        s << "        }\n"
+             "        workgroupBarrier();\n"
+             "    }\n"
+             "    var acc: array<array<" << T << ", " << tn << ">, " << tm << ">;\n";
+        for (int i = 0; i < tm; ++i)
+            for (int j = 0; j < tn; ++j)
+                s << "    acc[" << i << "][" << j << "] = acc" << i << "_" << j / 4 << "[" << j % 4 << "];\n";
+        return s.str();
     }
 
     namespace
@@ -52,11 +111,12 @@ namespace torch_webgpu::kernels
         const int64_t B = out.size(0) / slices;
         const int64_t M = out.size(1), N = out.size(2), K = a.size(2);
         const int64_t kc = (K + slices - 1) / slices;
-        const Tile tile = slices > 1 ? Tile{BM, BN, BK} : pick_tile(M, N);
-        const int tm = tile.bm / 16, tn = tile.bn / 16, la = tile.bm * tile.bk / 256, lw = tile.bk * tile.bn / 256;
 
         const CT ct = wgsl::compute_type(out.scalar_type());
         TORCH_CHECK(ct != CT::Bool, "torch_webgpu: matmul is not supported for bool tensors");
+        const bool vec = ct == CT::F32 || ct == CT::I32; // 64-bit integers: a scalar kernel
+        const GemmTile tile = slices > 1 || !vec ? GemmTile{BM, BN, BK} : pick_tile(B, M, N);
+        const int tm = tile.bm / 16, tn = tile.bn / 16, la = tile.bm * tile.bk / 256, lw = tile.bk * tile.bn / 256;
         const auto ta = a.scalar_type(), tw = w.scalar_type(), to = out.scalar_type();
         const auto tb = has_bias ? bias.scalar_type() : to;
 
@@ -79,7 +139,7 @@ namespace torch_webgpu::kernels
 
         std::ostringstream key;
         key << "mm|" << int(ta) << int(tw) << int(to) << int(tb) << has_bias << a_k_contig << w_n_contig << '|'
-            << a_b << w_b << bias_b << out_b << binds.size() << '|' << tile.bm << 'x' << tile.bn << 'x' << tile.bk;
+            << a_b << w_b << bias_b << out_b << binds.size() << '|' << tile.bm << 'x' << tile.bn << 'x' << tile.bk << vec;
 
         auto make_source = [&]()
         {
@@ -104,11 +164,25 @@ namespace torch_webgpu::kernels
             if (has_bias)
                 s << wgsl::load_fn("ld_b", "buf" + std::to_string(bias_b), tb, false);
             s << wgsl::store_fn("st_o", "buf" + std::to_string(out_b), to);
-            s << "var<workgroup> As: array<array<" << T << ", " << tile.bm << ">, " << tile.bk << ">;\n";
-            s << "var<workgroup> Ws: array<array<" << T << ", " << tile.bn << ">, " << tile.bk << ">;\n";
-
             auto cv = [&](const std::string &e, c10::ScalarType t)
             { return wgsl::convert(e, wgsl::compute_type(t), ct); };
+            if (vec)
+            {
+                s << "fn la(b: u32, gm: u32, gk: u32) -> " << T << " { return " << cv("ld_a(P.off[0] + b * P.sa[0] + gm * P.sa[1] + gk * P.sa[2])", ta) << "; }\n"
+                     "fn lw(b: u32, gk: u32, gn: u32) -> " << T << " { return " << cv("ld_w(P.off[1] + b * P.sw[0] + gk * P.sw[1] + gn * P.sw[2])", tw) << "; }\n";
+                s << gemm_tile_decls(tile, T)
+                  << "@compute @workgroup_size(16, 16, 1)\n"
+                     "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
+                     "    let tx = lid.x;\n    let ty = lid.y;\n    let tid = ty * 16u + tx;\n"
+                     "    let bz = wid.z;\n    let b = bz % P.nb;\n    let sl = bz / P.nb;\n"
+                     "    let kbeg = sl * P.kc;\n    let kend = min(P.K, kbeg + P.kc);\n"
+                     "    let m0 = wid.y * " << tile.bm << "u;\n    let n0 = wid.x * " << tile.bn << "u;\n"
+                  << gemm_tile_loop(tile, T, "la(b, ", "lw(b, ", a_k_contig, w_n_contig);
+            }
+            else
+            {
+            s << "var<workgroup> As: array<array<" << T << ", " << tile.bm << ">, " << tile.bk << ">;\n";
+            s << "var<workgroup> Ws: array<array<" << T << ", " << tile.bn << ">, " << tile.bk << ">;\n";
 
             s << "@compute @workgroup_size(16, 16, 1)\n"
                  "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
@@ -151,14 +225,15 @@ namespace torch_webgpu::kernels
                  "        }\n"
                  "        workgroupBarrier();\n"
                  "    }\n";
+            }
             s << "    let alpha = " << wgsl::scalar_from_word("P.alpha", ct) << ";\n";
             if (has_bias)
                 s << "    let beta = " << wgsl::scalar_from_word("P.beta", ct) << ";\n";
             s << "    for (var i = 0u; i < " << tm << "u; i++) {\n"
-                 "        let gm = m0 + ty + 16u * i;\n"
+                 "        let gm = m0 + " << (vec ? "ty * " + std::to_string(tm) + "u + i" : std::string("ty + 16u * i")) << ";\n"
                  "        if (gm >= P.M) { continue; }\n"
                  "        for (var j = 0u; j < " << tn << "u; j++) {\n"
-                 "            let gn = n0 + tx + 16u * j;\n"
+                 "            let gn = n0 + " << (vec ? "tx * " + std::to_string(tn) + "u + j" : std::string("tx + 16u * j")) << ";\n"
                  "            if (gn >= P.N) { continue; }\n"
                  "            var v = alpha * acc[i][j];\n";
             if (has_bias)
