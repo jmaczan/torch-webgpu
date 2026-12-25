@@ -186,7 +186,8 @@ namespace torch_webgpu::ops
             {
                 uint64_t so = core::byte_offset_of(src), dof = core::byte_offset_of(dst);
                 uint64_t n = static_cast<uint64_t>(dst.numel()) * esize;
-                if (aligned4(so) && aligned4(dof) && aligned4(n))
+                // (WebGPU has no copies within one buffer.)
+                if (aligned4(so) && aligned4(dof) && aligned4(n) && core::buffer_of(src).Get() != core::buffer_of(dst).Get())
                 {
                     core::Stream::get().copy_buffer(core::buffer_of(src), so, core::buffer_of(dst), dof, n);
                     return;

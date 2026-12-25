@@ -152,6 +152,14 @@ namespace torch_webgpu::ops
         // ---------------------------------------------------------- histc
         Tensor &histc_out_fn(const Tensor &self, int64_t bins, const at::Scalar &min, const at::Scalar &max, Tensor &out)
         {
+            // Integers are counted like CUDA does (the CPU refuses them):
+            // mixture-of-experts models count expert indices this way.
+            if (at::isIntegralType(self.scalar_type(), /*includeBool=*/false))
+            {
+                Tensor h = at::histc(self.to(at::kFloat), bins, min, max);
+                at::native::resize_output(out, h.sizes());
+                return out.copy_(h);
+            }
             check_float(self, "torch.histc");
             TORCH_CHECK(bins > 0, "torch.histc(): bins must be > 0, but got ", bins, " for dimension 0");
             double lo = min.toDouble(), hi = max.toDouble();

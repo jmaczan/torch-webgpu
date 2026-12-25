@@ -76,6 +76,15 @@ namespace torch_webgpu::ops
         void gemm(const Tensor &a, const Tensor &w, const Tensor &out, const Tensor &bias, const Scalar &beta,
                   const Scalar &alpha)
         {
+            if (out.numel() > 0 && a.numel() == 0)
+            {
+                // Sums over nothing (e.g. an expert that got no tokens).
+                if (bias.defined() && !beta.equal(0))
+                    out.copy_(bias * beta);
+                else
+                    out.zero_();
+                return;
+            }
             if (out.is_complex())
             {
                 if (out.numel() > 0)

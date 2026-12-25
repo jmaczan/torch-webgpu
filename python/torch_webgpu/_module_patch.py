@@ -59,11 +59,36 @@ def _retie(groups) -> None:
             m._parameters[n] = p
 
 
+def _move_lazy_params(module: torch.nn.Module, fn):
+    """Moves the uninitialized parameters / buffers of lazy modules, which
+    ``_apply`` would turn into ordinary ones, and hides them from it.
+    Returns the slots to restore."""
+    from torch.nn.parameter import is_lazy
+
+    slots, seen = [], set()
+    for m in module.modules():
+        for store in (m._parameters, m._buffers):
+            for name, p in store.items():
+                if p is None or not is_lazy(p):
+                    continue
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    probe = fn(torch.empty(0, dtype=p.dtype, device=p.device))
+                    if probe.device != p.device or probe.dtype != p.dtype:
+                        new = type(p)(requires_grad=p.requires_grad, device=probe.device, dtype=probe.dtype)
+                        torch.utils.swap_tensors(p, new)
+                slots.append((store, name, p))
+    for store, name, _ in slots:
+        store[name] = None
+    return slots
+
+
 def _apply(self, fn, recurse=True):
     if getattr(_state, "active", False) or torch.__future__.get_swap_module_params_on_conversion():
         return _orig_apply(self, fn, recurse)
     if not _involves_webgpu(self, fn):
         return _orig_apply(self, fn, recurse)
+    lazy = _move_lazy_params(self, fn)
     groups = _shared_params(self)
     _state.active = True
     torch.__future__.set_swap_module_params_on_conversion(True)
@@ -81,6 +106,8 @@ def _apply(self, fn, recurse=True):
     finally:
         torch.__future__.set_swap_module_params_on_conversion(False)
         _state.active = False
+        for store, name, p in lazy:
+            store[name] = p
 
 
 def install() -> None:
