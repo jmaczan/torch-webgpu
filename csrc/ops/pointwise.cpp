@@ -165,14 +165,14 @@ namespace torch_webgpu::ops
                WEBGPU_FALLBACK0(isneginf), WEBGPU_FALLBACK(isneginf, out))
 
         // gelu(self, approximate)
-        bool gelu_kernel(TensorIteratorBase &it, c10::string_view approximate)
+        bool gelu_kernel(TensorIteratorBase &it, std::string_view approximate)
         {
             if (approximate == "tanh")
                 return run(it, "gelu_tanh", {"gelu_tanh(x0)"});
             return run(it, "gelu", {"gelu_erf(x0)"});
         }
         WG_OP3(gelu, structured_gelu, [&](TensorIteratorBase &it) { return gelu_kernel(it, approximate); },
-               P1(c10::string_view, approximate), A1(approximate), WEBGPU_FALLBACK0(gelu),
+               P1(std::string_view, approximate), A1(approximate), WEBGPU_FALLBACK0(gelu),
                WEBGPU_FALLBACK(gelu, out), WEBGPU_FALLBACK0(gelu_))
 
         // ------------------------------------------------- scalar-param unary
@@ -225,7 +225,7 @@ namespace torch_webgpu::ops
         WG_OP3(div, structured_div_Tensor, K("div", fc("x0 / x1", "c_div(x0, x1)")), P1(const Tensor &, other), A1(other),
                WEBGPU_FALLBACK(div, Tensor), WEBGPU_FALLBACK(div, out), WEBGPU_FALLBACK(div_, Tensor))
 
-        bool div_mode_kernel(TensorIteratorBase &it, std::optional<c10::string_view> mode)
+        bool div_mode_kernel(TensorIteratorBase &it, std::optional<std::string_view> mode)
         {
             if (!mode.has_value())
                 return run(it, "div", fc("x0 / x1", "c_div(x0, x1)"));
@@ -236,7 +236,7 @@ namespace torch_webgpu::ops
             TORCH_CHECK(false, "div expected rounding_mode to be one of None, 'trunc', or 'floor' but found '", *mode, "'");
         }
         WG_OP3(div_mode, structured_div_Tensor_mode, [&](TensorIteratorBase &it) { return div_mode_kernel(it, rounding_mode); },
-               P2(const Tensor &, other, std::optional<c10::string_view>, rounding_mode), A2(other, rounding_mode),
+               P2(const Tensor &, other, std::optional<std::string_view>, rounding_mode), A2(other, rounding_mode),
                WEBGPU_FALLBACK(div, Tensor_mode), WEBGPU_FALLBACK(div, out_mode), WEBGPU_FALLBACK(div_, Tensor_mode))
 
         WG_OP2(maximum, structured_maximum, K("maximum", {"max_nan(x0, x1)", "max(x0, x1)", "x0 || x1", "i64_max(x0, x1)"}),
@@ -466,7 +466,7 @@ namespace torch_webgpu::ops
                P3(const Tensor &, self, const Scalar &, beta, const Scalar &, threshold), A3(self, beta, threshold),
                WEBGPU_FALLBACK0(softplus_backward), WEBGPU_FALLBACK(softplus_backward, grad_input))
 
-        bool gelu_backward_kernel(TensorIteratorBase &it, c10::string_view approximate)
+        bool gelu_backward_kernel(TensorIteratorBase &it, std::string_view approximate)
         {
             if (approximate == "tanh")
                 return run(it, "gelu_backward_tanh", {R"(
@@ -487,7 +487,7 @@ namespace torch_webgpu::ops
     return x0 * (cdf + x * pdf);)"});
         }
         WG_BWD(gelu_backward, structured_gelu_backward, [&](TensorIteratorBase &it) { return gelu_backward_kernel(it, approximate); },
-               P2(const Tensor &, self, c10::string_view, approximate), A2(self, approximate),
+               P2(const Tensor &, self, std::string_view, approximate), A2(self, approximate),
                WEBGPU_FALLBACK0(gelu_backward), WEBGPU_FALLBACK(gelu_backward, grad_input))
 
         Tensor elu_backward_fn(const Tensor &grad, const Scalar &alpha, const Scalar &scale, const Scalar &input_scale,

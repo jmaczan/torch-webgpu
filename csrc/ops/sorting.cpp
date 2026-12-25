@@ -265,7 +265,7 @@ namespace torch_webgpu::ops
 
         // ----------------------------------------------- searchsorted
         Tensor &searchsorted_impl(const Tensor &seq_in, const Tensor &self, bool out_int32, bool right,
-                                  std::optional<c10::string_view> side, const std::optional<Tensor> &sorter, Tensor &out)
+                                  std::optional<std::string_view> side, const std::optional<Tensor> &sorter, Tensor &out)
         {
             if (side.has_value())
             {
@@ -308,18 +308,18 @@ namespace torch_webgpu::ops
             return out;
         }
         Tensor searchsorted_fn(const Tensor &seq, const Tensor &self, bool out_int32, bool right,
-                               std::optional<c10::string_view> side, const std::optional<Tensor> &sorter)
+                               std::optional<std::string_view> side, const std::optional<Tensor> &sorter)
         {
             Tensor out = at::empty({0}, self.options().dtype(out_int32 ? at::kInt : at::kLong));
             return searchsorted_impl(seq, self, out_int32, right, side, sorter, out);
         }
         Tensor &searchsorted_out_fn(const Tensor &seq, const Tensor &self, bool out_int32, bool right,
-                                    std::optional<c10::string_view> side, const std::optional<Tensor> &sorter, Tensor &out)
+                                    std::optional<std::string_view> side, const std::optional<Tensor> &sorter, Tensor &out)
         {
             return searchsorted_impl(seq, self, out_int32, right, side, sorter, out);
         }
         Tensor searchsorted_scalar_fn(const Tensor &seq, const Scalar &self, bool out_int32, bool right,
-                                      std::optional<c10::string_view> side, const std::optional<Tensor> &sorter)
+                                      std::optional<std::string_view> side, const std::optional<Tensor> &sorter)
         {
             return searchsorted_fn(seq, at::scalar_tensor(self, seq.options()), out_int32, right, side, sorter);
         }

@@ -610,7 +610,7 @@ namespace torch_webgpu::ops
             if (q.dim() >= 2) // (not mode "r")
                 put(q, form_q(f, q.size(-1)));
         }
-        std::tuple<Tensor, Tensor> qr_fn(const Tensor &a, c10::string_view mode)
+        std::tuple<Tensor, Tensor> qr_fn(const Tensor &a, std::string_view mode)
         {
             if (!qr_ok(a))
                 return WEBGPU_FALLBACK0(linalg_qr)(a, mode);
@@ -619,7 +619,7 @@ namespace torch_webgpu::ops
             qr_impl(a, op.outputs_[0], op.outputs_[1]);
             return {op.outputs_[0], op.outputs_[1]};
         }
-        std::tuple<Tensor &, Tensor &> qr_out_fn(const Tensor &a, c10::string_view mode, Tensor &q, Tensor &r)
+        std::tuple<Tensor &, Tensor &> qr_out_fn(const Tensor &a, std::string_view mode, Tensor &q, Tensor &r)
         {
             if (!qr_ok(a))
                 return WEBGPU_FALLBACK(linalg_qr, out)(a, mode, q, r);

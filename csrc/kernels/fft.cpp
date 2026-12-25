@@ -29,6 +29,7 @@ namespace torch_webgpu::kernels
 
     namespace
     {
+        constexpr double kPi = 3.14159265358979323846; // (M_PI is not standard C++)
         constexpr int kMaxBatchDims = 7;
         constexpr int64_t kMaxPrime = 13;
 
@@ -101,8 +102,8 @@ namespace torch_webgpu::kernels
                     else if (4 * k == r)
                         s << rot(odd[k]);
                     else
-                        s << "cm(" << odd[k] << ", vec2<f32>(" << f32_lit(std::cos(2 * M_PI * k / r)) << ", "
-                          << f32_lit(sg * std::sin(2 * M_PI * k / r)) << "))";
+                        s << "cm(" << odd[k] << ", vec2<f32>(" << f32_lit(std::cos(2 * kPi * k / r)) << ", "
+                          << f32_lit(sg * std::sin(2 * kPi * k / r)) << "))";
                     s << ";\n";
                 }
                 for (int k = 0; k < r / 2; ++k)
@@ -127,10 +128,10 @@ namespace torch_webgpu::kernels
             {
                 s << pad << "let " << t << "c" << k << " = " << t << "z";
                 for (int j = 1; j <= h; ++j)
-                    s << " + " << f32_lit(std::cos(2 * M_PI * ((j * k) % r) / r)) << " * " << t << "a" << j;
+                    s << " + " << f32_lit(std::cos(2 * kPi * ((j * k) % r) / r)) << " * " << t << "a" << j;
                 s << ";\n" << pad << "let " << t << "d" << k << " = ";
                 for (int j = 1; j <= h; ++j)
-                    s << (j > 1 ? " + " : "") << f32_lit(std::sin(2 * M_PI * ((j * k) % r) / r)) << " * " << t << "b" << j;
+                    s << (j > 1 ? " + " : "") << f32_lit(std::sin(2 * kPi * ((j * k) % r) / r)) << " * " << t << "b" << j;
                 s << ";\n";
                 const std::string c = t + "c" + std::to_string(k), d = t + "d" + std::to_string(k);
                 s << pad << v[k] << " = " << c << " + " << rot(d) << "; " << v[r - k] << " = " << c << " - " << rot(d) << ";\n";
@@ -165,7 +166,7 @@ namespace torch_webgpu::kernels
                 auto *p = h.data_ptr<c10::complex<float>>();
                 for (int64_t k = 0; k < n; ++k)
                 {
-                    const double a = -2.0 * M_PI * static_cast<double>(k) / static_cast<double>(n);
+                    const double a = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(n);
                     p[k] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
                 }
                 return h.to(c10::Device(c10::DeviceType::PrivateUse1)); });
@@ -400,7 +401,7 @@ namespace torch_webgpu::kernels
                 auto *p = h.data_ptr<c10::complex<float>>();
                 for (int64_t k = 0; k < n; ++k)
                 {
-                    const double a = (forward ? -M_PI : M_PI) * static_cast<double>((k * k) % (2 * n)) / static_cast<double>(n);
+                    const double a = (forward ? -kPi : kPi) * static_cast<double>((k * k) % (2 * n)) / static_cast<double>(n);
                     p[k] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
                 }
                 return h.to(in.device()); });
@@ -410,7 +411,7 @@ namespace torch_webgpu::kernels
                 auto *p = h.data_ptr<c10::complex<float>>();
                 for (int64_t k = 0; k < n; ++k)
                 {
-                    const double a = (forward ? M_PI : -M_PI) * static_cast<double>((k * k) % (2 * n)) / static_cast<double>(n);
+                    const double a = (forward ? kPi : -kPi) * static_cast<double>((k * k) % (2 * n)) / static_cast<double>(n);
                     p[k] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
                     if (k)
                         p[m - k] = p[k];

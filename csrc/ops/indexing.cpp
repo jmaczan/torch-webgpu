@@ -159,7 +159,7 @@ namespace torch_webgpu::ops
             kernels::run_scatter(iter, {size_or_1(dst, dim)}, {stride_or_1(dst, dim)}, mode);
         }
 
-        ScatterMode reduce_mode(c10::string_view reduce)
+        ScatterMode reduce_mode(std::string_view reduce)
         {
             if (reduce == "add" || reduce == "sum")
                 return ScatterMode::Add;
@@ -237,10 +237,10 @@ namespace torch_webgpu::ops
                    WEBGPU_FALLBACK(scatter, value_out), WEBGPU_FALLBACK(scatter_, value))
         WG_SCATTER(scatter_add, structured_scatter_add, SP1(const Tensor &, src), SA1(src), src, ScatterMode::Add,
                    WEBGPU_FALLBACK0(scatter_add), WEBGPU_FALLBACK(scatter_add, out), WEBGPU_FALLBACK0(scatter_add_))
-        WG_SCATTER(scatter_reduce, structured_scatter_reduce, SP2(const Tensor &, src, c10::string_view, reduce),
+        WG_SCATTER(scatter_reduce, structured_scatter_reduce, SP2(const Tensor &, src, std::string_view, reduce),
                    SA2(src, reduce), src, reduce_mode(reduce), WEBGPU_FALLBACK(scatter, reduce),
                    WEBGPU_FALLBACK(scatter, reduce_out), WEBGPU_FALLBACK(scatter_, reduce))
-        WG_SCATTER(scatter_value_reduce, structured_scatter_value_reduce, SP2(const Scalar &, value, c10::string_view, reduce),
+        WG_SCATTER(scatter_value_reduce, structured_scatter_value_reduce, SP2(const Scalar &, value, std::string_view, reduce),
                    SA2(value, reduce), value_tensor(self, value), reduce_mode(reduce),
                    WEBGPU_FALLBACK(scatter, value_reduce), WEBGPU_FALLBACK(scatter, value_reduce_out),
                    WEBGPU_FALLBACK(scatter_, value_reduce))
@@ -248,7 +248,7 @@ namespace torch_webgpu::ops
         // scatter_reduce.two(self, dim, index, src, reduce, include_self), as
         // CPU/CUDA: without include_self the scattered-to positions start
         // from the reduction's identity; mean = sum / count (floor for ints).
-        Scalar reduce_identity(c10::string_view reduce, at::ScalarType t)
+        Scalar reduce_identity(std::string_view reduce, at::ScalarType t)
         {
             const bool fp = at::isFloatingType(t);
             if (reduce == "prod")
@@ -261,10 +261,10 @@ namespace torch_webgpu::ops
                           : AT_DISPATCH_INTEGRAL_TYPES_AND(at::kBool, t, "max", [] { return Scalar(std::numeric_limits<scalar_t>::max()); });
             return 0;
         }
-        ScatterMode two_mode(c10::string_view reduce) { return reduce == "mean" ? ScatterMode::Add : reduce_mode(reduce); }
+        ScatterMode two_mode(std::string_view reduce) { return reduce == "mean" ? ScatterMode::Add : reduce_mode(reduce); }
 
         void scatter_reduce_two_impl(const Tensor &out, int64_t dim, const Tensor &index, const Tensor &src,
-                                     c10::string_view reduce, bool include_self)
+                                     std::string_view reduce, bool include_self)
         {
             if (index.numel() == 0)
                 return;
@@ -283,12 +283,12 @@ namespace torch_webgpu::ops
                     out.div_(count, "floor");
             }
         }
-        bool scatter_two_supported(const Tensor &self, c10::string_view reduce)
+        bool scatter_two_supported(const Tensor &self, std::string_view reduce)
         {
             return scatter_supported(self, two_mode(reduce)) && self.scalar_type() != at::kBool;
         }
         Tensor scatter_reduce_two_fn(const Tensor &self, int64_t dim, const Tensor &index, const Tensor &src,
-                                     c10::string_view reduce, bool include_self)
+                                     std::string_view reduce, bool include_self)
         {
             if (!scatter_two_supported(self, reduce))
                 return WEBGPU_FALLBACK(scatter_reduce, two)(self, dim, index, src, reduce, include_self);
@@ -300,7 +300,7 @@ namespace torch_webgpu::ops
             return std::move(out);
         }
         Tensor &scatter_reduce_two_out_fn(const Tensor &self, int64_t dim, const Tensor &index, const Tensor &src,
-                                          c10::string_view reduce, bool include_self, Tensor &out)
+                                          std::string_view reduce, bool include_self, Tensor &out)
         {
             if (!scatter_two_supported(self, reduce))
                 return WEBGPU_FALLBACK(scatter_reduce, two_out)(self, dim, index, src, reduce, include_self, out);
@@ -314,7 +314,7 @@ namespace torch_webgpu::ops
             return out;
         }
         Tensor &scatter_reduce_two_inplace_fn(Tensor &self, int64_t dim, const Tensor &index, const Tensor &src,
-                                              c10::string_view reduce, bool include_self)
+                                              std::string_view reduce, bool include_self)
         {
             if (!scatter_two_supported(self, reduce))
                 return WEBGPU_FALLBACK(scatter_reduce_, two)(self, dim, index, src, reduce, include_self);
@@ -328,7 +328,7 @@ namespace torch_webgpu::ops
         // index_reduce(self, dim, index, source, reduce, include_self): the
         // scatter_reduce of `source` with `index` broadcast along `dim`.
         Tensor &index_reduce_out_fn(const Tensor &self, int64_t dim, const Tensor &index, const Tensor &source,
-                                    c10::string_view reduce, bool include_self, Tensor &out)
+                                    std::string_view reduce, bool include_self, Tensor &out)
         {
             if (!scatter_two_supported(self, reduce))
                 return WEBGPU_FALLBACK(index_reduce, out)(self, dim, index, source, reduce, include_self, out);

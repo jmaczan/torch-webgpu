@@ -25,6 +25,7 @@
 #include <ATen/ops/special_xlog1py_meta.h>
 #include <ATen/ops/special_zeta_meta.h>
 #include <torch/library.h>
+#include <torch/version.h>
 
 #include <cmath>
 
@@ -238,7 +239,13 @@ namespace torch_webgpu::ops
 
         // ----------------------------------------------------------- angle
         // Real inputs: pi for negatives, 0 otherwise, NaN kept; integers
-        // promote to the default float dtype.
+        // promote to the default float dtype. Since PyTorch 2.16 the sign bit
+        // decides, as in NumPy: angle(-0.0) is pi.
+#if TORCH_VERSION_MAJOR > 2 || TORCH_VERSION_MINOR >= 16
+        const char *const kAngle = "select(select(0.0, 3.14159265358979323846, (bitcast<u32>(x0) >> 31u) == 1u), x0, isnan_f(x0))";
+#else
+        const char *const kAngle = "select(select(0.0, 3.14159265358979323846, x0 < 0.0), x0, isnan_f(x0))";
+#endif
         Tensor &angle_out_fn(const Tensor &self, Tensor &out)
         {
             if (self.scalar_type() == at::kComplexFloat && is_webgpu(out) && out.scalar_type() == at::kFloat)
@@ -246,7 +253,7 @@ namespace torch_webgpu::ops
             if (self.is_complex() || !gpu_dtypes_ok({self, out}))
                 return WEBGPU_FALLBACK(angle, out)(self, out);
             auto it = at::TensorIterator::unary_float_op(out, self);
-            if (!run(it, "angle", {"select(select(0.0, 3.14159265358979323846, x0 < 0.0), x0, isnan_f(x0))"},
+            if (!run(it, "angle", {kAngle},
                      Opts{.in_ct = CT::F32}))
                 return WEBGPU_FALLBACK(angle, out)(self, out);
             return out;
@@ -262,7 +269,7 @@ namespace torch_webgpu::ops
                 return WEBGPU_FALLBACK0(angle)(self);
             Tensor out;
             auto it = at::TensorIterator::unary_float_op(out, self);
-            run(it, "angle", {"select(select(0.0, 3.14159265358979323846, x0 < 0.0), x0, isnan_f(x0))"},
+            run(it, "angle", {kAngle},
                 Opts{.in_ct = CT::F32});
             return it.output();
         }
