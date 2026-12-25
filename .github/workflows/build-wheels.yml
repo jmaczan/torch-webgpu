@@ -469,8 +469,11 @@ jobs:
         # adapter, which not every runner image offers. (Dawn lists it like a
         # GPU: asking for a fallback adapter excludes all of D3D12.)
         continue-on-error: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 10
         run: |
           cat > smoke.py <<'EOF'
+          import faulthandler
+          faulthandler.dump_traceback_later(300, exit=True)  # shows where it hangs
           import torch, torch_webgpu
           torch.manual_seed(0)
           x, y = torch.randn(64, 8), torch.randint(0, 3, (64,))
