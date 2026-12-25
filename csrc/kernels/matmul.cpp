@@ -767,10 +767,69 @@ namespace torch_webgpu::kernels
         return true;
     }
 
+    // out = alpha * (sum over s of part[s]) + beta * bias, in one dispatch.
+    // part: [S, B, M, N] contiguous in the compute type.
+    void combine_slices(const at::Tensor &part, const at::Tensor &out, const at::Tensor &bias, const c10::Scalar &beta,
+                        const c10::Scalar &alpha, bool has_bias)
+    {
+        const int64_t S = part.size(0), B = out.size(0), M = out.size(1), N = out.size(2);
+        const auto to = out.scalar_type(), tb = has_bias ? bias.scalar_type() : to;
+        const CT ct = wgsl::compute_type(to);
+        core::BindingSet bs;
+        const int out_r = bs.add(out, true, wgsl::is_subword(to)), part_r = bs.add(part);
+        const int bias_r = has_bias ? bs.add(bias) : -1; // (may alias out)
+        bs.finalize();
+        std::ostringstream key;
+        key << "mm_combine|" << int(to) << ',' << int(tb) << ',' << has_bias << '|' << bs.binding(out_r) << bs.binding(part_r)
+            << (has_bias ? bs.binding(bias_r) : -1);
+        auto make = [&]()
+        {
+            const char *T = wgsl::type_name(ct);
+            std::ostringstream s;
+            s << wgsl::prelude()
+              << "struct Params {\n  B: u32, M: u32, N: u32, S: u32,\n  so: vec4<u32>, sb: vec4<u32>, off: vec4<u32>,\n"
+                 "  alpha: u32, beta: u32, row_stride: u32, _p: u32,\n};\n";
+            const auto &bb = bs.bindings();
+            for (size_t i = 0; i < bb.size(); ++i)
+                s << "@group(0) @binding(" << i << ") var<storage, " << (bb[i].written ? "read_write" : "read") << "> buf" << i
+                  << ": array<" << (bb[i].atomic ? "atomic<u32>" : "u32") << ">;\n";
+            s << "@group(0) @binding(" << bb.size() << ") var<uniform> P: Params;\n";
+            auto buf = [&](int r) { return "buf" + std::to_string(bs.binding(r)); };
+            s << wgsl::store_fn("st_o", buf(out_r), to);
+            if (has_bias)
+                s << wgsl::load_fn("ld_b", buf(bias_r), tb, bb[bs.binding(bias_r)].atomic);
+            s << "@compute @workgroup_size(256)\n"
+                 "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                 "    let i = gid.x + gid.y * P.row_stride;\n    let n = P.B * P.M * P.N;\n    if (i >= n) { return; }\n"
+              << "    var v = " << T << "(0);\n"
+              << "    for (var s = 0u; s < P.S; s++) { v += bitcast<" << T << ">(" << buf(part_r) << "[P.off[1] + s * n + i]); }\n"
+              << "    v *= " << wgsl::scalar_from_word("P.alpha", ct) << ";\n"
+              << "    let c = i % P.N;\n    let r = (i / P.N) % P.M;\n    let b = i / (P.N * P.M);\n";
+            if (has_bias)
+                s << "    v += " << wgsl::scalar_from_word("P.beta", ct) << " * "
+                  << wgsl::convert("ld_b(P.off[2] + b * P.sb[0] + r * P.sb[1] + c * P.sb[2])", wgsl::compute_type(tb), ct) << ";\n";
+            s << "    st_o(P.off[0] + b * P.so[0] + r * P.so[1] + c * P.so[2], " << wgsl::convert("v", ct, wgsl::compute_type(to))
+              << ");\n}\n";
+            return s.str();
+        };
+        const auto &pipeline = core::get_pipeline(key.str(), make, "matmul_combine");
+        const auto grid = core::grid_1d(static_cast<uint64_t>(B * M * N), 256);
+        core::Params p;
+        p.u32(u32_of(B, "batch")).u32(u32_of(M, "M")).u32(u32_of(N, "N")).u32(u32_of(S, "slices"));
+        for (int d = 0; d < 3; ++d)
+            p.u32(u32_of(out.stride(d), "stride"));
+        p.u32(0);
+        for (int d = 0; d < 3; ++d)
+            p.u32(has_bias ? u32_of(bias.stride(d), "stride") : 0u);
+        p.u32(0);
+        p.u32(bs.offset(out_r)).u32(bs.offset(part_r)).u32(has_bias ? bs.offset(bias_r) : 0u).u32(0);
+        p.u32(scalar_word(alpha, ct)).u32(has_bias ? scalar_word(beta, ct) : 0u).u32(grid.row_stride).u32(0);
+        core::launch(pipeline, bs.buffers(), p.data(), p.size(), grid);
+    }
+
     // Split-K: when the tiled GEMM's grid is too small to fill the GPU (e.g.
     // M = 16..128 against a large N x K weight), compute K-slices into
-    // partial products and sum them (a column reduction), then apply
-    // alpha / beta / bias.
+    // partial products, then sum them and apply alpha / beta / bias.
     bool launch_split_k(const at::Tensor &a, const at::Tensor &w, const at::Tensor &out, const at::Tensor &bias,
                         const c10::Scalar &beta, const c10::Scalar &alpha, bool has_bias)
     {
@@ -788,12 +847,7 @@ namespace torch_webgpu::kernels
         const auto pdt = ct == CT::F32 ? at::kFloat : at::kInt; // partials in the compute type
         at::Tensor part = at::empty({S, B, M, N}, out.options().dtype(pdt));
         launch_matmul(a, w, part.view({S * B, M, N}), at::Tensor(), 0, 1, false, S);
-        at::Tensor res = part.sum(0, false, pdt);
-        if (!(alpha.isIntegral(false) ? alpha.toLong() == 1 : alpha.toDouble() == 1.0))
-            res.mul_(alpha);
-        if (has_bias)
-            res.add_(bias.to(pdt), beta);
-        const_cast<at::Tensor &>(out).copy_(res);
+        combine_slices(part, out, bias, beta, alpha, has_bias);
         return true;
     }
 

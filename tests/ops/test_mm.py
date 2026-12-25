@@ -73,3 +73,22 @@ def test_mm_tile_shapes(shape, transposed, dtype):
     expected = a.float() @ w.float()
     tol = {torch.float32: 1e-4, torch.bfloat16: 3e-2, torch.float16: 3e-3}[dtype]
     torch.testing.assert_close(out, expected, atol=tol, rtol=tol, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
+@pytest.mark.parametrize("beta,alpha,bias", [(1, 1, (70,)), (2, 3, (20, 70)), (0, 2, (20, 1))])
+def test_few_rows_split(dtype, beta, alpha, bias):
+    """Few output tiles: K is split over workgroups and the parts are summed."""
+    torch.manual_seed(0)
+    make = lambda *s: torch.randint(-3, 4, s).to(dtype)  # noqa: E731 (exact in every dtype)
+    a, w, b = make(20, 1100), make(1100, 70), make(*bias)
+    exact = lambda t: t.double()  # noqa: E731
+    expected = beta * exact(b) + alpha * (exact(a) @ exact(w))
+    out = torch.addmm(b.to("webgpu"), a.to("webgpu"), w.to("webgpu"), beta=beta, alpha=alpha)
+    torch.testing.assert_close(out.cpu(), expected.to(dtype), atol=0, rtol=0)
+    # in place, into a strided output
+    big = make(20, 141)
+    dev = big.to("webgpu")
+    dev[:, 1::2].addmm_(a.to("webgpu"), w.to("webgpu"), beta=beta, alpha=alpha)
+    big[:, 1::2] = (beta * exact(big[:, 1::2]) + alpha * (exact(a) @ exact(w))).to(dtype)
+    torch.testing.assert_close(dev.cpu(), big, atol=0, rtol=0)
