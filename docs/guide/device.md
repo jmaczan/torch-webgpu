@@ -1,81 +1,109 @@
 # Using device="webgpu"
 
-torch-webgpu registers a custom PyTorch device called `webgpu`. You can use it just like `cuda` or `mps`.
+Importing `torch_webgpu` registers a PyTorch device called `webgpu`. It is used like `cuda` or `mps`,
+and `torch.webgpu` has the functions `torch.cuda` has. There is one device, `webgpu:0`.
 
-## Creating Tensors
+## Tensors and modules
 
 ```python
 import torch
 import torch_webgpu
 
-# Create directly on WebGPU
-x = torch.tensor([1.0, 2.0, 3.0], device="webgpu")
-y = torch.randn(3, 4, device="webgpu")
-z = torch.zeros(10, device="webgpu")
+x = torch.randn(3, 4, device="webgpu")   # create on the device
+y = torch.ones(4).to("webgpu")           # or move there; .webgpu() is a shorthand
+print((x @ y).cpu(), x.is_webgpu)
+
+model = torch.nn.Linear(4, 2).to("webgpu")
+model(x).sum().backward()                # autograd, optimizers, hooks work as usual
+
+with torch.device("webgpu"):             # or torch.set_default_device("webgpu")
+    model = torch.nn.Linear(4, 2)
 ```
 
-## Moving Tensors
+## Data types
+
+float32, float16, bfloat16, complex64, int64, int32, int16, int8, uint8 and bool. The half types are
+stored in 16 bits and computed in float32. int64 is exact (emulated with 32-bit integers).
+
+WebGPU has no 64-bit floats: float64 and complex128 tensors can be stored on the device, but their
+operations run on the CPU, with a warning. Convert to float32 first where speed matters.
+
+## Execution is asynchronous
+
+Operations are recorded and submitted to the GPU in batches; reading a value (`.cpu()`, `.item()`,
+`print`) waits for the result. To time something, wait before reading the clock:
 
 ```python
-# CPU to WebGPU
-cpu_tensor = torch.randn(3, 3)
-webgpu_tensor = cpu_tensor.to("webgpu")
+import time
 
-# WebGPU to CPU
-back_to_cpu = webgpu_tensor.to("cpu")
-
-# Alternative syntax
-webgpu_tensor = cpu_tensor.webgpu()  # Not yet supported
+torch.webgpu.synchronize()
+start = time.perf_counter()
+z = x @ x.T
+torch.webgpu.synchronize()
+print(time.perf_counter() - start)
 ```
 
-## Checking Device
+Errors that only the GPU can detect, such as an index out of bounds, are raised at the next
+synchronization, not by the operation that caused them. With `TORCH_WEBGPU_DEBUG=1` every kernel waits
+for the GPU, so the error comes from the right line (and everything is slower):
+
+```bash
+TORCH_WEBGPU_DEBUG=1 python my_script.py
+```
+
+## Memory
 
 ```python
-x = torch.tensor([1.0], device="webgpu")
-print(x.device)  # webgpu
-print(x.is_webgpu)  # Not yet supported, use str(x.device) == "webgpu"
+print(torch.webgpu.memory_allocated())      # bytes in live tensors
+print(torch.webgpu.memory_reserved())       # plus freed memory kept for reuse
+torch.webgpu.empty_cache()                  # give that back to the system
+print(torch.webgpu.mem_get_info())          # (free, total), native Vulkan / Metal / D3D12 only
 ```
 
-## Supported Data Types
-
-Currently, torch-webgpu supports:
-
-- ✅ `torch.float32` (default, recommended)
-- 🚧 `torch.float16` (coming soon)
-- 🚧 `torch.int32`
-- 🚧 `torch.int64`
+"Free" doesn't account for other programs, which WebGPU doesn't report. The same numbers are available
+through `torch.accelerator`. When memory runs out, `torch.OutOfMemoryError` is raised, and the device
+stays usable:
 
 ```python
-# Use float32 for now
-x = torch.tensor([1.0, 2.0], dtype=torch.float32, device="webgpu")
+try:
+    x = torch.empty(1 << 45, device="webgpu")
+except torch.OutOfMemoryError as e:
+    print(e)
 ```
 
-## Device Transfers
-
-Data transfer between CPU and WebGPU:
+## Mixed precision
 
 ```python
-# CPU → WebGPU
-x_cpu = torch.randn(1000, 1000)
-x_webgpu = x_cpu.to("webgpu")  # Copies data to GPU memory
-
-# WebGPU → CPU
-x_back = x_webgpu.to("cpu")  # Copies data back
-
-# In-place operations stay on device
-x_webgpu.mul_(2)  # Still on WebGPU
+opt = torch.optim.AdamW(model.parameters(), fused=True)
+with torch.autocast("webgpu", dtype=torch.bfloat16):
+    loss = model(torch.randn(8, 4, device="webgpu")).square().mean()
+loss.backward()
+opt.step()
 ```
 
-## Limitations
+For float16, scale the loss with `torch.amp.GradScaler("webgpu")`. It warns once that `reciprocal` runs
+on the CPU: the scaler inverts its scale, one number, in float64.
 
-Current limitations of the device backend:
+## Random numbers
 
-1. **Only float32** - Other dtypes coming soon
-2. **Synchronous execution** - Operations block until complete
-3. **No direct CUDA interop** - Must go through CPU
+`torch.manual_seed` seeds the device too. `torch.Generator("webgpu")` creates a separate generator, and
+`torch.webgpu.get_rng_state` / `set_rng_state` save and restore the default one. The numbers differ
+from the CPU's for the same seed.
 
-## Best Practices
+## Processes and threads
 
-1. **Minimize transfers** - Keep data on WebGPU as long as possible
-2. **Use torch.compile** - For models, the compiler is more optimized
-3. **Batch operations** - Larger operations are more efficient
+Threads can share the device. A process forked after the device was first used can't use it, and gets an
+error saying so; start such processes with `spawn`:
+
+```python
+context = torch.multiprocessing.get_context("spawn")
+```
+
+Webgpu tensors can't be sent to another process: send `tensor.cpu()`. `DataLoader` workers are fine as
+long as the dataset returns CPU tensors. `pin_memory=True` is accepted and does nothing.
+
+## Not supported
+
+- More than one device, and `torch.distributed` between devices.
+- Quantized tensors (`torch.quantize_per_tensor`).
+- Sharing memory with CUDA or NumPy: copy through the CPU. DLPack works between webgpu tensors.

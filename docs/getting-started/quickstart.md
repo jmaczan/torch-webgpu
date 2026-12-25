@@ -41,55 +41,36 @@ result = e.to("cpu")
 print(result.numpy())
 ```
 
-## Using torch.compile
-
-For best performance with models, use `torch.compile`:
+## Train a Model
 
 ```python
-from torch_webgpu.compiler.webgpu_compiler import webgpu_backend
+model = torch.nn.Sequential(torch.nn.Linear(784, 128), torch.nn.ReLU(), torch.nn.Linear(128, 10)).to("webgpu")
+optimizer = torch.optim.AdamW(model.parameters())
+images = torch.randn(32, 784, device="webgpu")
+labels = torch.randint(0, 10, (32,), device="webgpu")
 
-@torch.compile(backend=webgpu_backend)
-def my_model(x):
-    x = torch.relu(x @ weights + bias)
-    return x
-
-# The function is compiled for WebGPU
-output = my_model(input_tensor)
+for step in range(10):
+    loss = torch.nn.functional.cross_entropy(model(images), labels)
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad()
+print(loss.item())
 ```
 
-## Full Example: Simple Neural Network
+## Using torch.compile
+
+`torch.compile` fuses operations into fewer GPU kernels. The first call compiles, later ones are faster:
 
 ```python
-import torch
-import torch.nn as nn
-import torch_webgpu
-from torch_webgpu.compiler.webgpu_compiler import webgpu_backend
-
-# Define a simple model
-class MLP(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc1 = nn.Linear(784, 128)
-        self.fc2 = nn.Linear(128, 10)
-
-    def forward(self, x):
-        x = torch.relu(self.fc1(x))
-        return self.fc2(x)
-
-# Create and compile
-model = MLP()
-model.eval()
-compiled_model = torch.compile(model, backend=webgpu_backend)
-
-# Run inference
+compiled = torch.compile(model)
 with torch.no_grad():
-    input_data = torch.randn(1, 784)
-    output = compiled_model(input_data)
-    print(output.shape)  # torch.Size([1, 10])
+    print(compiled(images).shape)  # torch.Size([32, 10])
 ```
 
 ## Next Steps
 
-- [Run Qwen LLM](../examples/qwen.md) - Compile and run a real LLM
+- [Using device="webgpu"](../guide/device.md) - Dtypes, memory, errors, processes
+- [With accelerate, Trainer, PEFT...](../guide/libraries.md)
+- [Run Qwen LLM](../examples/qwen.md) - Run and compile a real LLM
 - [Supported Ops](../guide/ops.md) - See what operations are available
 - [torch.compile Guide](../guide/compile.md) - Learn more about the compiler

@@ -66,7 +66,7 @@ Profile GPU time per kernel with timestamp queries:
 
 ```python
 with torch.webgpu.profiler.profile() as prof:
-    compiled_model(x)
+    model(ids)
 print(prof.table())
 ```
 
@@ -88,11 +88,16 @@ print(prof.table())
 - **Autograd, `torch.autocast(device_type="webgpu")`, `torch.save` / `load`, pickling**, weight tying.
 - **CPU fallback** for anything without a native kernel (it warns once per op; see below).
 
+accelerate, `transformers.Trainer`, PEFT, diffusers, timm, torchvision and Lightning work, some with a
+setting: see [the guide](docs/guide/libraries.md).
+
 ### Differences from CPU / CUDA
 
 - **No float64 / complex128 compute**: WebGPU hardware has no float64. Such tensors can live on the
   device, but ops on them run on the CPU (with a warning saying so). Use float32 / complex64.
 - **Float32 denormals flush to zero** (as on most GPUs).
+- **One device**: no `torch.distributed`. Processes must start with `spawn`, not `fork`, once the device has
+  been used.
 - Results agree with the CPU to float32 precision, not bit for bit (different summation orders, etc.).
 
 ## Configuration
@@ -109,7 +114,7 @@ print(prof.table())
 | `TORCH_WEBGPU_MIN_BATCH=N` | Every N dispatches, submit early if the GPU has finished all earlier work (default 16) |
 | `TORCH_WEBGPU_NO_PROLOGUE_FUSION=1` | torch.compile: keep RMSNorm / SwiGLU as separate kernels instead of computing them inside decode GEMVs |
 | `TORCH_WEBGPU_DUMP_SHADERS=dir` | Write every generated WGSL shader to `dir` |
-| `TORCH_WEBGPU_DEBUG=1` | Log adapter / device information |
+| `TORCH_WEBGPU_DEBUG=1` | Wait for the GPU after every kernel, so its errors (index out of bounds, ...) are raised by the operation that caused them; log adapter / device information |
 
 ## Portability
 
@@ -188,27 +193,6 @@ You can fund the project to give me more spare time to work on it. My email: `gi
 The project started 26 Oct 2025. I have been coding it by hand and learning a lot about PyTorch internals and ML compilation in general. Once I made the project to the point where you could compile and run MLP on WebGPU, on 10 Jan 2026 I started to generate many missing ops using AI agents. In just 2 days, AI boosted the project from compiling and running MLPs to compiling and running LLMs ❤️
 
 ### Open a GitHub issue if you have more questions. Thanks and let's build this bridge!
-
-## Ops support 
-Many of important ops are implemented. If any is missing, feel free to open a PR or an issue. Thanks!
-
-## Device / to
-
-- [x] CPU <-> WebGPU
-- [ ] CUDA <-> WebGPU
-- [ ] MPS <-> WebGPU
-- [ ] Intel Gaudi <-> WebGPU
-- [ ] XLA <-> WebGPU
-
-## TODOs
-
-- performance wasn't a priority yet
-- only float32 supported
-- `wgpu::Queue.Submit()` handled synchronously
-- some ops fallback to CPU
-- add more compiler optimizations
-- get high performance without platform specific (CUDA, MPS, ROCm) kernels. Five ingredients should be enough to get there - PyTorch, Python, C++, WGSL shaders and WebGPU runtime. Currently, `torch-webpgu` uses Google Dawn
-- implement missing ops
 
 ## Resources
 

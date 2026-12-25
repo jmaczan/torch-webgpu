@@ -5,9 +5,11 @@
 // [N, G, C/G, K..., L...] patches (no copy), materialized once as a
 // [N, G, C/G*K, L] matrix and multiplied with the [G, O/G, C/G*K] weight by
 // the batched GEMM kernel. Transposed convolutions are expressed as regular
-// convolutions over a zero-dilated input with flipped, transposed weights.
+// convolutions over a zero-dilated input with flipped, transposed weights, or
+// (strided ones) as a GEMM whose columns are summed into the output.
 
 #include <ATen/ATen.h>
+#include <ATen/OpMathType.h>
 #include <torch/library.h>
 
 #include "kernels/custom_gemm.h"
@@ -162,6 +164,38 @@ namespace torch_webgpu::ops
         Tensor conv2d_implicit_grad_input(const Tensor &go, const Tensor &x, const Tensor &w, const Ints &stride,
                                           const Ints &padding, const Ints &dilation, int64_t groups);
 
+        int64_t product(at::IntArrayRef v) { return c10::multiply_integers(v); }
+
+        // Transposed convolution by folding: the products of every input
+        // position with the kernel, [N, G, C/G * prod(K), prod(L)], summed into
+        // the output. Needs prod(stride) times less memory than the im2col of
+        // the zero-dilated input.
+        Tensor conv_transposed_fold(const Tensor &input, const Tensor &weight, const Ints &ksize, const Ints &stride,
+                                    const Ints &padding, const Ints &dilation, const Ints &output_padding, int64_t groups)
+        {
+            const size_t nd = ksize.size();
+            const int64_t N = input.size(0), Cin = weight.size(0), C = weight.size(1) * groups;
+            const Ints in_sz(input.sizes().begin() + 2, input.sizes().end());
+            Ints full; // the output before `padding` is cropped
+            for (size_t d = 0; d < nd; ++d)
+                full.push_back((in_sz[d] - 1) * stride[d] + dilation[d] * (ksize[d] - 1) + 1 + std::max<int64_t>(output_padding[d], 0));
+            const auto acc = at::toOpMathType(input.scalar_type());
+            Tensor wt = weight.reshape({groups, Cin / groups, -1}).transpose(1, 2);                         // [G, CK, Cin/G]
+            Tensor cols = at::matmul(wt.unsqueeze(0).to(acc), input.reshape({N, groups, Cin / groups, -1}).to(acc)); // [N, G, CK, L]
+            Ints grid{1, 1};
+            grid.insert(grid.end(), full.begin(), full.end());
+            Tensor pos = at::arange(product(full), input.options().dtype(at::kInt)).view(grid);
+            Tensor index = im2col(pos, ksize, stride, dilation, 1, in_sz).flatten();
+            Tensor out = at::zeros({N * C, product(full)}, input.options().dtype(acc));
+            out.index_add_(1, index, cols.reshape({N * C, -1}));
+            grid[0] = N;
+            grid[1] = C;
+            out = out.view(grid);
+            for (size_t d = 0; d < nd; ++d)
+                out = out.narrow(2 + d, padding[d], full[d] - 2 * padding[d] + std::min<int64_t>(output_padding[d], 0));
+            return out.to(input.scalar_type()).contiguous();
+        }
+
         Tensor conv_transposed_forward(const Tensor &input, const Tensor &weight, const std::optional<Tensor> &bias,
                                        const Ints &stride, const Ints &padding, const Ints &dilation,
                                        const Ints &output_padding, int64_t groups)
@@ -177,6 +211,23 @@ namespace torch_webgpu::ops
                 Tensor out = conv2d_implicit_grad_input(input, like, weight, stride, padding, dilation, groups);
                 if (bias.has_value() && bias->defined())
                     out.add_(bias->view({1, -1, 1, 1}));
+                return out;
+            }
+            // Elements of the matrices either way needs; about equal (stride 1),
+            // the im2col is faster.
+            int64_t dilated = weight.size(0) * product(ksize);
+            const int64_t fold = weight.size(1) * groups * product(ksize) * product(input.sizes().slice(2));
+            for (size_t d = 0; d < ksize.size(); ++d)
+                dilated *= (input.size(2 + d) - 1) * stride[d] - 2 * padding[d] + dilation[d] * (ksize[d] - 1) + output_padding[d] + 1;
+            if (fold * 3 < dilated && input.numel() > 0)
+            {
+                Tensor out = conv_transposed_fold(input, weight, ksize, stride, padding, dilation, output_padding, groups);
+                if (bias.has_value() && bias->defined())
+                {
+                    Ints bshape(out.dim(), 1);
+                    bshape[1] = -1;
+                    out = out + bias->view(bshape);
+                }
                 return out;
             }
             Tensor xin = transposed_input(input, ksize, stride, padding, dilation, output_padding);

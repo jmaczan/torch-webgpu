@@ -70,3 +70,31 @@ def test_strided_operands(nd, arg):
     dev = [t.to("webgpu") for t in ts]
     dev[arg] = torch.stack([ts[arg], ts[arg] + 9], -1).to("webgpu")[..., 0]
     torch.testing.assert_close(f(*dev).cpu(), f(*ts), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("nd", [1, 3])
+def test_strided_transposed_fold(nd, groups):
+    """Strided transposed convolutions and input gradients in 1-d / 3-d sum
+    the products of each position with the kernel into the output."""
+    conv, tconv = getattr(F, f"conv{nd}d"), getattr(F, f"conv_transpose{nd}d")
+    k, s, p, d = [3, 2, 3][:nd], [3, 2, 2][:nd], [1, 0, 2][:nd], [1, 2, 2][:nd]
+    x, w = torch.randn(2, 4, *[9] * nd), torch.randn(6, 4 // groups, *k)
+    y, b = torch.randn(2, 6, *[3] * nd), torch.randn(4)
+    xd = x.to(D).requires_grad_()
+    x.requires_grad_()
+    conv(x, w, None, s, p, d, groups).square().sum().backward()
+    conv(xd, w.to(D), None, s, p, d, groups).square().sum().backward()
+    torch.testing.assert_close(xd.grad.cpu(), x.grad, atol=1e-3, rtol=1e-4)
+    out = tconv(y, w, b, s, p, [1] * nd, groups, d)
+    torch.testing.assert_close(tconv(y.to(D), w.to(D), b.to(D), s, p, [1] * nd, groups, d).cpu(), out, atol=1e-4, rtol=1e-4)
+
+
+def test_conv3d_patch_embedding_input_grad():
+    """The input gradient of a video patch embedding needed 43 GB once."""
+    x, w = torch.randn(1, 3, 16, 112, 112), torch.randn(96, 3, 3, 7, 7) / 50
+    xd = x.to(D).requires_grad_()
+    x.requires_grad_()
+    F.conv3d(x, w, None, (2, 4, 4), (1, 3, 3)).sum().backward()
+    F.conv3d(xd, w.to(D), None, (2, 4, 4), (1, 3, 3)).sum().backward()
+    torch.testing.assert_close(xd.grad.cpu(), x.grad, atol=1e-3, rtol=1e-3)

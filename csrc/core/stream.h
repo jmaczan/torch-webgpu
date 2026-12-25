@@ -60,6 +60,8 @@ namespace torch_webgpu::core
         void flush();
         // Submits recorded work and waits for the GPU to finish it.
         void synchronize();
+        // Waits for the submitted work only, and raises no errors.
+        wgpu::QueueWorkDoneStatus wait_submitted();
 
         // Device-side error flag for indexing kernels (bind as
         // array<atomic<u32>>; kernels atomicOr a non-zero code on

@@ -161,5 +161,7 @@ namespace torch_webgpu::core
         desc.entries = entries.data();
         wgpu::BindGroup bg = ctx.device().CreateBindGroup(&desc);
         stream.dispatch(p.pipeline, bg, grid.x, grid.y, grid.z, &p.label);
+        if (debug_enabled())
+            stream.synchronize();
     }
 }

@@ -78,9 +78,7 @@ def _patch_tensor_printing():
 
 _patch_tensor_printing()
 
-from . import _module_patch  # noqa: E402
-
-_module_patch.install()
+from . import _module_patch  # noqa: F401 E402
 
 from .compiler.webgpu_compiler import webgpu_backend  # noqa: F401 E402
 from . import _inductor  # noqa: E402
@@ -94,7 +92,7 @@ def _shutdown_at_exit() -> None:
     # recompiles hot shaders in the background) that crash the process if
     # exit() destroys the driver's globals under them; destroying the device
     # stops them.
-    if not _C._context_created():
+    if not _C._context_created() or _C._in_bad_fork():
         return
     for step in (_C._synchronize, _C._shutdown):
         try:

@@ -38,6 +38,8 @@ __all__ = [
     "memory_allocated",
     "max_memory_allocated",
     "memory_reserved",
+    "max_memory_reserved",
+    "mem_get_info",
     "memory_stats",
     "reset_peak_memory_stats",
     "empty_cache",
@@ -45,6 +47,8 @@ __all__ = [
     "is_bf16_supported",
     "current_stream",
     "default_stream",
+    "set_stream",
+    "stream",
     "Stream",
     "Event",
     "device",
@@ -59,7 +63,17 @@ def is_available() -> bool:
 
 
 def is_initialized() -> bool:
-    return is_available()
+    """Whether this process has used the device already."""
+    return bool(_C._context_created())
+
+
+def __getattr__(name: str):
+    # PyTorch reads `torch.<device>._initialized` before it saves and restores
+    # RNG states, e.g. in torch.utils.checkpoint: without it, dropout draws
+    # another mask when a checkpointed forward is recomputed.
+    if name == "_initialized":
+        return is_initialized()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def init() -> None:
@@ -71,7 +85,7 @@ def _lazy_init() -> None:
 
 
 def _is_in_bad_fork() -> bool:
-    return False
+    return bool(_C._in_bad_fork())
 
 
 def device_count() -> int:
@@ -215,6 +229,17 @@ def memory_reserved(device: _DeviceLike = None) -> int:
     return memory_stats(device)["reserved_bytes"]
 
 
+def max_memory_reserved(device: _DeviceLike = None) -> int:
+    return memory_stats(device)["peak_reserved_bytes"]
+
+
+def mem_get_info(device: _DeviceLike = None) -> tuple[int, int]:
+    """(free, total) device memory in bytes. WebGPU doesn't tell what other
+    processes use: "free" is the total minus what this process reserves."""
+    _check_index(device)
+    return _C._memory_info()
+
+
 def reset_peak_memory_stats(device: _DeviceLike = None) -> None:
     _check_index(device)
     _C._reset_peak_memory_stats()
@@ -290,6 +315,10 @@ def default_stream(device: _DeviceLike = None) -> Stream:
 
 def stream(stream: Stream | None = None) -> Stream:
     return stream or current_stream()
+
+
+def set_stream(stream: Stream) -> None:
+    """Does nothing: there is only one stream."""
 
 
 class Event:
