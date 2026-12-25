@@ -1,0 +1,320 @@
+// Sparse operators whose ATen implementation doesn't depend on the device: they
+// only rearrange metadata and call dense operators on the indices and values.
+// PyTorch registers these same functions for its CPU and its CUDA backends (see
+// the dispatch tables in native_functions.yaml); operators with a different
+// kernel per device are in sparse.cpp.
+
+#include <ATen/NativeFunctions.h>
+#include <torch/library.h>
+
+namespace torch_webgpu::ops
+{
+    using at::Tensor;
+#define SHARED(name, fn) m.impl(name, TORCH_FN(at::native::fn))
+    // For overloaded functions: the type selects one.
+#define SHARED_AS(name, fn, ...) m.impl(name, TORCH_FN((static_cast<std::add_pointer_t<__VA_ARGS__>>(&at::native::fn))))
+
+    TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m)
+    {
+        SHARED("abs", abs_sparse);
+        SHARED("abs_", abs_sparse_);
+        SHARED("abs.out", abs_sparse_out);
+        SHARED("view_as_real", view_as_real_sparse);
+        SHARED("view_as_complex", view_as_complex_sparse);
+        SHARED("sgn", sgn_sparse);
+        SHARED("sgn_", sgn_sparse_);
+        SHARED("sgn.out", sgn_sparse_out);
+        SHARED("conj_physical.out", conj_physical_out_sparse);
+        SHARED("add.Tensor", add_sparse);
+        SHARED("add_.Tensor", add_sparse_);
+        SHARED("asinh", asinh_sparse);
+        SHARED("asinh_", asinh_sparse_);
+        SHARED("asinh.out", asinh_sparse_out);
+        SHARED("atanh", atanh_sparse);
+        SHARED("atanh_", atanh_sparse_);
+        SHARED("atanh.out", atanh_sparse_out);
+        SHARED("asin", asin_sparse);
+        SHARED("asin_", asin_sparse_);
+        SHARED("asin.out", asin_sparse_out);
+        SHARED("atan", atan_sparse);
+        SHARED("atan_", atan_sparse_);
+        SHARED("atan.out", atan_sparse_out);
+        SHARED("_sparse_broadcast_to", sparse_broadcast_to);
+        SHARED("cat", cat_sparse);
+        SHARED("ceil", ceil_sparse);
+        SHARED("ceil_", ceil_sparse_);
+        SHARED("ceil.out", ceil_sparse_out);
+        SHARED("copy_", copy_sparse_wrapper_);
+        SHARED_AS("div.Tensor", div_sparse, Tensor(const Tensor &, const Tensor &));
+        SHARED_AS("div_.Tensor", div_sparse_, Tensor &(Tensor &, const Tensor &));
+        SHARED_AS("div.out", div_out_sparse_zerodim, Tensor &(const Tensor &, const Tensor &, Tensor &));
+        SHARED_AS("div.Tensor_mode", div_sparse, Tensor(const Tensor &, const Tensor &, std::optional<std::string_view>));
+        SHARED_AS("div_.Tensor_mode", div_sparse_, Tensor &(Tensor &, const Tensor &, std::optional<std::string_view>));
+        SHARED_AS("div.out_mode", div_out_sparse_zerodim, Tensor &(const Tensor &, const Tensor &, std::optional<std::string_view>, Tensor &));
+        SHARED("empty.memory_format", empty_sparse);
+        SHARED("empty_like", empty_like_sparse_coo);
+        SHARED("erf", erf_sparse);
+        SHARED("erf_", erf_sparse_);
+        SHARED("erf.out", erf_sparse_out);
+        SHARED("expm1", expm1_sparse);
+        SHARED("expm1_", expm1_sparse_);
+        SHARED("expm1.out", expm1_sparse_out);
+        SHARED("floor", floor_sparse);
+        SHARED("floor_", floor_sparse_);
+        SHARED("floor.out", floor_sparse_out);
+        SHARED("floor_divide", floor_divide_sparse);
+        SHARED("floor_divide_.Tensor", floor_divide_sparse_);
+        SHARED("floor_divide.out", floor_divide_out_sparse_zerodim);
+        SHARED("frac", frac_sparse);
+        SHARED("frac_", frac_sparse_);
+        SHARED("frac.out", frac_sparse_out);
+        SHARED("isnan", isnan_sparse);
+        SHARED("nan_to_num", nan_to_num_sparse);
+        SHARED("nan_to_num_", nan_to_num_sparse_);
+        SHARED("nan_to_num.out", nan_to_num_sparse_out);
+        SHARED("log1p", log1p_sparse);
+        SHARED("log1p_", log1p_sparse_);
+        SHARED("log1p.out", log1p_sparse_out);
+        SHARED_AS("mm", _sparse_mm, Tensor(const Tensor &, const Tensor &));
+        SHARED("mm.out", _sparse_mm_out);
+        SHARED("mul.Tensor", mul_sparse);
+        SHARED("mul_.Tensor", mul_sparse_);
+        SHARED("mv", mv_sparse);
+        SHARED("narrow_copy", narrow_copy_sparse);
+        SHARED("permute", permute_sparse_coo);
+        SHARED("rad2deg", rad2deg_sparse);
+        SHARED("rad2deg_", rad2deg_sparse_);
+        SHARED("rad2deg.out", rad2deg_sparse_out);
+        SHARED("deg2rad", deg2rad_sparse);
+        SHARED("deg2rad_", deg2rad_sparse_);
+        SHARED("deg2rad.out", deg2rad_sparse_out);
+        SHARED("neg", neg_sparse);
+        SHARED("neg_", neg_sparse_);
+        SHARED("neg.out", neg_out_sparse);
+        SHARED("round", round_sparse);
+        SHARED("round_", round_sparse_);
+        SHARED("round.out", round_sparse_out);
+        SHARED("relu", relu_sparse);
+        SHARED("relu_", relu_sparse_);
+        SHARED("sin", sin_sparse);
+        SHARED("sin_", sin_sparse_);
+        SHARED("sin.out", sin_sparse_out);
+        SHARED("sinh", sinh_sparse);
+        SHARED("sinh_", sinh_sparse_);
+        SHARED("sinh.out", sinh_sparse_out);
+        SHARED("sum", sum_coo);
+        SHARED("sum.dim_IntList", sum_sparse_coo);
+        SHARED("sqrt", sqrt_sparse);
+        SHARED("sqrt_", sqrt_sparse_);
+        SHARED("sqrt.out", sqrt_sparse_out);
+        SHARED("tan", tan_sparse);
+        SHARED("tan_", tan_sparse_);
+        SHARED("tan.out", tan_sparse_out);
+        SHARED("tanh", tanh_sparse);
+        SHARED("tanh_", tanh_sparse_);
+        SHARED("tanh.out", tanh_sparse_out);
+        SHARED("threshold_backward.grad_input", threshold_backward_sparse_out);
+        SHARED("threshold_backward", threshold_backward_sparse);
+        SHARED("trunc", trunc_sparse);
+        SHARED("trunc_", trunc_sparse_);
+        SHARED("trunc.out", trunc_sparse_out);
+        SHARED("unsqueeze", unsqueeze_sparse);
+        SHARED("zeros.out", zeros_sparse_out);
+        SHARED_AS("native_norm", norm_sparse, Tensor(const Tensor &, const at::Scalar &));
+        SHARED_AS("native_norm.ScalarOpt_dim_dtype", norm_sparse, Tensor(const Tensor &, const std::optional<at::Scalar> &, at::IntArrayRef, bool, std::optional<at::ScalarType>));
+        SHARED("norm.ScalarOpt_dim_dtype", sparse_dtype_norm);
+        SHARED("norm.ScalarOpt_dim", sparse_norm);
+        SHARED("clone", clone_sparse);
+        SHARED("resize_as_sparse_", resize_as_sparse_);
+        SHARED("zero_", zero_sparse_);
+        SHARED("sub.out", sub_out_sparse);
+        SHARED("sub.Tensor", sub_sparse);
+        SHARED("sub_.Tensor", sub_sparse_);
+        SHARED("_sparse_coo_tensor_with_dims", new_with_dims_sparse);
+        SHARED("_sparse_coo_tensor_with_dims_and_tensors", new_with_dims_and_tensor_sparse_symint);
+        SHARED("sparse_resize_", sparse_resize_);
+        SHARED("sparse_resize_and_clear_", sparse_resize_and_clear_);
+        SHARED("_to_dense", sparse_to_dense);
+        SHARED("sparse_dim", sparse_dim_sparse);
+        SHARED("_dimI", sparse_dim_sparse);
+        SHARED("dense_dim", dense_dim_sparse);
+        SHARED("_dimV", dense_dim_sparse);
+        SHARED("_nnz", _nnz_sparse);
+        SHARED("is_coalesced", is_coalesced_sparse);
+        SHARED("_indices", _indices_sparse);
+        SHARED("_values", _values_sparse);
+        SHARED("_coalesced_", _coalesced_sparse_);
+        SHARED("indices", indices_sparse);
+        SHARED("values", values_sparse);
+        SHARED("copy_sparse_to_sparse_", copy_sparse_);
+        SHARED_AS("_to_sparse.sparse_dim", sparse_coo_to_sparse, Tensor(const Tensor &, int64_t));
+        SHARED_AS("_to_sparse", sparse_coo_to_sparse, Tensor(const Tensor &, std::optional<at::Layout>, at::OptionalIntArrayRef, std::optional<int64_t>));
+        SHARED("_to_sparse_csr", coo_to_sparse_csr);
+        SHARED("_to_sparse_csc", coo_to_sparse_csc);
+        SHARED("_to_sparse_bsr", coo_to_sparse_bsr);
+        SHARED("_to_sparse_bsc", coo_to_sparse_bsc);
+        SHARED("erfinv", erfinv_sparse);
+        SHARED("erfinv_", erfinv_sparse_);
+        SHARED("erfinv.out", erfinv_sparse_out);
+        SHARED("sign", sign_sparse);
+        SHARED("sign_", sign_sparse_);
+        SHARED("sign.out", sign_sparse_out);
+        SHARED("signbit", signbit_sparse);
+        SHARED("signbit.out", signbit_sparse_out);
+        SHARED("any", any_sparse);
+        SHARED("pow.Tensor_Scalar_out", pow_out_sparse_scalar);
+        SHARED("pow.Tensor_Scalar", pow_sparse_scalar);
+        SHARED("isinf", isinf_sparse);
+        SHARED("isposinf", isposinf_sparse);
+        SHARED("isposinf.out", isposinf_sparse_out);
+        SHARED("isneginf", isneginf_sparse);
+        SHARED("isneginf.out", isneginf_sparse_out);
+        SHARED("linalg_vector_norm", linalg_vector_norm_sparse);
+    }
+
+    TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m)
+    {
+        SHARED("abs", abs_sparse_csr);
+        SHARED("abs_", abs_sparse_csr_);
+        SHARED("abs.out", abs_sparse_csr_out);
+        SHARED("angle", angle_sparse_csr);
+        SHARED("angle.out", angle_sparse_csr_out);
+        SHARED("sgn", sgn_sparse_csr);
+        SHARED("sgn_", sgn_sparse_csr_);
+        SHARED("sgn.out", sgn_sparse_csr_out);
+        SHARED("_conj_physical", conj_physical_sparse_csr);
+        SHARED("conj_physical.out", conj_physical_sparse_csr_out);
+        SHARED("conj_physical_", conj_physical_sparse_csr_);
+        SHARED("add.Tensor", add_sparse_csr);
+        SHARED("add_.Tensor", add_sparse_csr_);
+        SHARED("asinh", asinh_sparse_csr);
+        SHARED("asinh_", asinh_sparse_csr_);
+        SHARED("asinh.out", asinh_sparse_csr_out);
+        SHARED("atanh", atanh_sparse_csr);
+        SHARED("atanh_", atanh_sparse_csr_);
+        SHARED("atanh.out", atanh_sparse_csr_out);
+        SHARED("asin", asin_sparse_csr);
+        SHARED("asin_", asin_sparse_csr_);
+        SHARED("asin.out", asin_sparse_csr_out);
+        SHARED("atan", atan_sparse_csr);
+        SHARED("atan_", atan_sparse_csr_);
+        SHARED("atan.out", atan_sparse_csr_out);
+        SHARED("ceil", ceil_sparse_csr);
+        SHARED("ceil_", ceil_sparse_csr_);
+        SHARED("ceil.out", ceil_sparse_csr_out);
+        SHARED("copy_", copy_sparse_compressed_);
+        SHARED("empty.memory_format", empty_sparse_compressed);
+        SHARED("resize_", resize_sparse_csr_);
+        SHARED("empty_like", empty_like_sparse_csr);
+        SHARED("erf", erf_sparse_csr);
+        SHARED("erf_", erf_sparse_csr_);
+        SHARED("erf.out", erf_sparse_csr_out);
+        SHARED("expm1", expm1_sparse_csr);
+        SHARED("expm1_", expm1_sparse_csr_);
+        SHARED("expm1.out", expm1_sparse_csr_out);
+        SHARED("fill_.Scalar", fill_sparse_csr_);
+        SHARED("floor", floor_sparse_csr);
+        SHARED("floor_", floor_sparse_csr_);
+        SHARED("floor.out", floor_sparse_csr_out);
+        SHARED("frac", frac_sparse_csr);
+        SHARED("frac_", frac_sparse_csr_);
+        SHARED("frac.out", frac_sparse_csr_out);
+        SHARED("isnan", isnan_sparse_csr);
+        SHARED("log1p", log1p_sparse_csr);
+        SHARED("log1p_", log1p_sparse_csr_);
+        SHARED("log1p.out", log1p_sparse_csr_out);
+        SHARED("mm", _sparse_csr_mm);
+        SHARED("mm.out", _sparse_csr_mm_out);
+        SHARED("mul.Tensor", mul_sparse_csr);
+        SHARED("mul_.Tensor", mul_sparse_csr_);
+        SHARED("mul.out", mul_out_sparse_csr);
+        SHARED("mul.Scalar", mul_scalar_sparse_csr);
+        SHARED("mul_.Scalar", mul__scalar_sparse_csr);
+        SHARED("rad2deg", rad2deg_sparse_csr);
+        SHARED("rad2deg_", rad2deg_sparse_csr_);
+        SHARED("rad2deg.out", rad2deg_sparse_csr_out);
+        SHARED("deg2rad", deg2rad_sparse_csr);
+        SHARED("deg2rad_", deg2rad_sparse_csr_);
+        SHARED("deg2rad.out", deg2rad_sparse_csr_out);
+        SHARED("neg", neg_sparse_csr);
+        SHARED("neg_", neg_sparse_csr_);
+        SHARED("neg.out", neg_sparse_csr_out);
+        SHARED("round", round_sparse_csr);
+        SHARED("round_", round_sparse_csr_);
+        SHARED("round.out", round_sparse_csr_out);
+        SHARED("relu", relu_sparse_csr);
+        SHARED("relu_", relu_sparse_csr_);
+        SHARED("select.int", select_sparse_csr);
+        SHARED("sin", sin_sparse_csr);
+        SHARED("sin_", sin_sparse_csr_);
+        SHARED("sin.out", sin_sparse_csr_out);
+        SHARED("sinh", sinh_sparse_csr);
+        SHARED("sinh_", sinh_sparse_csr_);
+        SHARED("sinh.out", sinh_sparse_csr_out);
+        SHARED("sum", sum_csr);
+        SHARED("sum.dim_IntList", sum_sparse_compressed);
+        SHARED("sqrt", sqrt_sparse_csr);
+        SHARED("sqrt_", sqrt_sparse_csr_);
+        SHARED("sqrt.out", sqrt_sparse_csr_out);
+        SHARED("tan", tan_sparse_csr);
+        SHARED("tan_", tan_sparse_csr_);
+        SHARED("tan.out", tan_sparse_csr_out);
+        SHARED("tanh", tanh_sparse_csr);
+        SHARED("tanh_", tanh_sparse_csr_);
+        SHARED("tanh.out", tanh_sparse_csr_out);
+        SHARED("threshold_backward.grad_input", threshold_backward_sparse_compressed_out);
+        SHARED("threshold_backward", threshold_backward_sparse_compressed);
+        SHARED("trunc", trunc_sparse_csr);
+        SHARED("trunc_", trunc_sparse_csr_);
+        SHARED("trunc.out", trunc_sparse_csr_out);
+        SHARED("clone", clone_sparse_compressed);
+        SHARED("resize_as_sparse_", resize_as_sparse_compressed_);
+        SHARED("zero_", zero_sparse_csr_);
+        SHARED("addmm", addmm_sparse_compressed_dense);
+        SHARED("sparse_mask", sparse_mask_sparse_compressed);
+        SHARED("_to_dense", sparse_compressed_to_dense);
+        SHARED("sparse_dim", sparse_dim_sparse_csr);
+        SHARED("dense_dim", dense_dim_sparse_csr);
+        SHARED("_nnz", _nnz_sparse_csr);
+        SHARED("values", values_sparse_csr);
+        SHARED("crow_indices", crow_indices_sparse_csr);
+        SHARED("col_indices", col_indices_sparse_csr);
+        SHARED("ccol_indices", ccol_indices_sparse_csr);
+        SHARED("row_indices", row_indices_sparse_csr);
+        SHARED_AS("_to_sparse.sparse_dim", sparse_compressed_to_sparse, Tensor(const Tensor &, int64_t));
+        SHARED_AS("_to_sparse", sparse_compressed_to_sparse, Tensor(const Tensor &, std::optional<at::Layout>, at::OptionalIntArrayRef, std::optional<int64_t>));
+        SHARED("_to_sparse_csr", sparse_compressed_to_sparse_csr);
+        SHARED("_to_sparse_csc", sparse_compressed_to_sparse_csc);
+        SHARED("_to_sparse_bsr", sparse_compressed_to_sparse_bsr);
+        SHARED("_to_sparse_bsc", sparse_compressed_to_sparse_bsc);
+        SHARED("erfinv", erfinv_sparse_csr);
+        SHARED("erfinv_", erfinv_sparse_csr_);
+        SHARED("erfinv.out", erfinv_sparse_csr_out);
+        SHARED("sign", sign_sparse_csr);
+        SHARED("sign_", sign_sparse_csr_);
+        SHARED("sign.out", sign_sparse_csr_out);
+        SHARED("signbit", signbit_sparse_csr);
+        SHARED("signbit.out", signbit_sparse_csr_out);
+        SHARED("normal_", normal_sparse_csr_);
+        SHARED("isinf", isinf_sparse_csr);
+        SHARED("isposinf", isposinf_sparse_csr);
+        SHARED("isposinf.out", isposinf_sparse_csr_out);
+        SHARED("isneginf", isneginf_sparse_csr);
+        SHARED("isneginf.out", isneginf_sparse_csr_out);
+        SHARED("select_copy.int", select_copy_sparse_csr);
+    }
+
+    // Dense tensors to sparse layouts.
+    TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
+    {
+        SHARED_AS("_to_sparse.sparse_dim", dense_to_sparse, Tensor(const Tensor &, int64_t));
+        SHARED_AS("_to_sparse", dense_to_sparse, Tensor(const Tensor &, std::optional<at::Layout>, at::OptionalIntArrayRef, std::optional<int64_t>));
+        SHARED("_to_sparse_csr", dense_to_sparse_csr);
+        SHARED("_to_sparse_csc", dense_to_sparse_csc);
+        SHARED("_to_sparse_bsr", dense_to_sparse_bsr);
+        SHARED("_to_sparse_bsc", dense_to_sparse_bsc);
+    }
+
+#undef SHARED
+#undef SHARED_AS
+}

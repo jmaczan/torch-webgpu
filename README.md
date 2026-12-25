@@ -80,6 +80,8 @@ print(prof.table())
   losses, upsampling, padding, grid sampling, embedding bags, histograms, FFTs, linear solves and
   factorizations (Cholesky, LU, QR), fused optimizers and more. Every op in PyTorch's
   OpInfo database is checked against the CPU, forward and backward.
+- **Sparse tensors**: COO and compressed (CSR, CSC, BSR, BSC) layouts, products, arithmetic, masks,
+  conversions, gradients, `nn.Embedding(sparse=True)` with SGD / SparseAdam / Adagrad.
 - **Dtypes**: float32, float16, bfloat16, complex64, int64 (exact, emulated), int32, int16, int8,
   uint8, bool.
   Half types compute in float32 (like CUDA's "opmath").

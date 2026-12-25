@@ -70,6 +70,91 @@ namespace torch_webgpu::ops
         }
     }
 
+    namespace
+    {
+        bool is_sparse_layout(const at::Tensor &t) { return t.defined() && t.layout() != at::kStrided; }
+
+        bool has_sparse_argument(const torch::jit::Stack &stack, size_t n)
+        {
+            for (size_t i = stack.size() - n; i < stack.size(); ++i)
+            {
+                if (stack[i].isTensor() && is_sparse_layout(stack[i].toTensor()))
+                    return true;
+                if (stack[i].isTensorList())
+                    for (const auto &t : stack[i].toTensorVector())
+                        if (is_sparse_layout(t))
+                            return true;
+            }
+            return false;
+        }
+
+        // at::native::cpu_fallback handles dense tensors only.
+        void sparse_cpu_fallback(const c10::OperatorHandle &op, torch::jit::Stack *stack)
+        {
+            const auto &schema = op.schema();
+            const size_t n = schema.arguments().size(), base = stack->size() - n;
+            const std::vector<c10::IValue> args(stack->begin() + base, stack->end());
+            std::optional<at::Device> device;
+            auto to_cpu = [&](const at::Tensor &t)
+            {
+                if (is_webgpu(t) && !device)
+                    device = t.device();
+                return is_webgpu(t) ? t.to(at::kCPU) : t;
+            };
+            std::vector<at::Tensor> cpu(n);
+            for (size_t i = 0; i < n; ++i)
+            {
+                c10::IValue &v = (*stack)[base + i];
+                if (v.isTensor())
+                    v = cpu[i] = to_cpu(v.toTensor());
+                else if (v.isTensorList())
+                {
+                    c10::List<at::Tensor> l;
+                    for (const auto &t : v.toTensorVector())
+                        l.push_back(to_cpu(t));
+                    v = l;
+                }
+                else if (v.isOptionalTensorList())
+                {
+                    c10::List<std::optional<at::Tensor>> l;
+                    for (const auto &t : v.toOptionalTensorVector())
+                        l.push_back(t ? std::optional<at::Tensor>(to_cpu(*t)) : t);
+                    v = l;
+                }
+                else if (v.isDevice())
+                    v = c10::Device(at::kCPU);
+            }
+            op.callBoxed(stack);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const auto *alias = schema.arguments()[i].alias_info();
+                if (alias && alias->isWrite() && args[i].isTensor() && is_webgpu(args[i].toTensor()))
+                {
+                    at::Tensor t = args[i].toTensor();
+                    if (t.layout() == at::kStrided)
+                        at::native::resize_output(t, cpu[i].sizes());
+                    t.copy_(cpu[i]);
+                }
+            }
+            const size_t results = schema.returns().size(), first = stack->size() - results;
+            for (size_t r = 0; r < results; ++r)
+            {
+                c10::IValue &v = (*stack)[first + r];
+                if (!v.isTensor() || !v.toTensor().defined())
+                    continue;
+                const at::Tensor t = v.toTensor();
+                size_t same = n;
+                for (size_t i = 0; i < n; ++i)
+                    if (cpu[i].defined() && cpu[i].is_same(t))
+                        same = i;
+                if (same < n)
+                    v = args[same]; // in-place and out= variants return their argument
+                else if (device && t.device().is_cpu())
+                    v = t.to(*device);
+            }
+        }
+    }
+
     void cpu_fallback(const c10::OperatorHandle &op, torch::jit::Stack *stack)
     {
         const auto &name = op.schema().operator_name();
@@ -102,7 +187,10 @@ namespace torch_webgpu::ops
                 }
             }
         }
-        at::native::cpu_fallback(op, stack);
+        if (has_sparse_argument(*stack, op.schema().arguments().size()))
+            sparse_cpu_fallback(op, stack);
+        else
+            at::native::cpu_fallback(op, stack);
     }
 
     std::vector<std::string> fallback_ops_seen()
@@ -112,6 +200,14 @@ namespace torch_webgpu::ops
     }
 
     TORCH_LIBRARY_IMPL(_, PrivateUse1, m)
+    {
+        m.fallback(torch::CppFunction::makeFromBoxedFunction<&cpu_fallback>());
+    }
+    TORCH_LIBRARY_IMPL(_, SparsePrivateUse1, m)
+    {
+        m.fallback(torch::CppFunction::makeFromBoxedFunction<&cpu_fallback>());
+    }
+    TORCH_LIBRARY_IMPL(_, SparseCsrPrivateUse1, m)
     {
         m.fallback(torch::CppFunction::makeFromBoxedFunction<&cpu_fallback>());
     }
