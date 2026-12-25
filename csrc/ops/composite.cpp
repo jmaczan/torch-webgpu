@@ -43,6 +43,8 @@ namespace torch_webgpu::ops
             auto sizes = input.sizes().vec();
             sizes[0] = coefficients.size(0);
             // (PyTorch passes CPU coefficients unless the input is on CUDA)
+            if (input.is_complex() && !coefficients.is_complex())
+                return at::view_as_complex(linear_combination_fn(at::view_as_real(input), coefficients));
             return at::mm(coefficients.to(input.device()), input.reshape({input.size(0), -1})).view(sizes);
         }
         Tensor &linear_combination_out_fn(const Tensor &input, const Tensor &coefficients, Tensor &out)
@@ -56,13 +58,13 @@ namespace torch_webgpu::ops
         // (at::native's version calls its CPU helpers directly.)
         Tensor matrix_exp_fn(const Tensor &a_)
         {
-            if (!gpu_dtypes_ok({a_}))
+            if (!elementwise_dtypes_ok({a_}))
                 return WEBGPU_FALLBACK0(linalg_matrix_exp)(a_);
             TORCH_CHECK(a_.dim() >= 2 && a_.size(-1) == a_.size(-2),
                         "linalg.matrix_exp: A must be batches of square matrices, but they are ", a_.size(-2), " by ", a_.size(-1), " matrices");
             if (a_.numel() == 0)
                 return a_.clone();
-            Tensor a = a_.to(at::kFloat);
+            Tensor a = a_.is_complex() ? a_.resolve_conj() : a_.to(at::kFloat);
             const int64_t n = a.size(-1);
             Tensor norm = a.abs().sum(-2).amax(-1);
             Tensor squarings = (norm / 1.461661507209034).log2().ceil().nan_to_num(0.0, 0.0, 0.0).clamp(0, 64);

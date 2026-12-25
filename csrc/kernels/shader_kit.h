@@ -1,5 +1,6 @@
 #pragma once
-// Helpers for small hand-written kernels over a few float32 / int32 tensors.
+// Helpers for small hand-written kernels over a few float32, int32 or
+// complex64 tensors.
 
 #include <ATen/ATen.h>
 
@@ -14,7 +15,7 @@ namespace torch_webgpu::kernels
     {
         at::Tensor t;
         const char *name;
-        const char *type; // f32, i32, u32, or vec4<f32> (see run_shader)
+        const char *type; // f32, i32, u32, c64 (vec2<f32>), or vec4<f32> (see run_shader)
         bool written;
     };
 

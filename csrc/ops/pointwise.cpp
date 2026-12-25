@@ -139,7 +139,8 @@ namespace torch_webgpu::ops
         WG_UNARY(erf, K("erf", {"erf_f(x0)"}))
         WG_UNARY(erfc, K("erfc", {"erfc_f(x0)"}))
         WG_UNARY(erfinv, K("erfinv", {"erfinv_f(x0)"}))
-        WG_UNARY(sinc, K("sinc", {"select(sin_f(3.14159265358979 * x0) / (3.14159265358979 * x0), 1.0, x0 == 0.0)"}))
+        WG_UNARY(sinc, K("sinc", {.f = "select(sin_f(3.14159265358979 * x0) / (3.14159265358979 * x0), 1.0, x0 == 0.0)",
+                                 .c = "if (x0.x == 0.0 && x0.y == 0.0) { return vec2<f32>(1.0, 0.0); } return c_div(c_sin(3.14159265358979 * x0), 3.14159265358979 * x0);"}))
         WG_UNARY(neg, K("neg", {"-x0", "-x0", nullptr, "i64_neg(x0)", "-x0"}))
         WG_UNARY(floor, K("floor", {"floor(x0)", "x0", "x0", "x0"}))
         WG_UNARY(ceil, K("ceil", {"ceil(x0)", "x0", "x0", "x0"}))
@@ -149,7 +150,7 @@ namespace torch_webgpu::ops
         WG_UNARY(sign, K("sign", {"select(sign(x0), 0.0, isnan_f(x0))", "sign(x0)", "x0", "i64_sign(x0)"}))
         WG_UNARY(sgn, K("sgn", {"select(sign(x0), 0.0, isnan_f(x0))", "sign(x0)", "x0", "i64_sign(x0)", "c_sgn(x0)"}))
         WG_UNARY(bitwise_not, K("bitwise_not", {nullptr, "~x0", "!x0", "~x0"}))
-        WG_UNARY(silu, K("silu", {"x0 / (1.0 + exp(-x0))"}))
+        WG_UNARY(silu, K("silu", {.f = "x0 / (1.0 + exp(-x0))", .c = "c_mul(x0, c_sigmoid(x0))"}))
         WG_UNARY(mish, K("mish", {"x0 * tanh_f(select(log1p_f(exp(x0)), x0, x0 > 20.0))"}))
         WG_UNARY(hardsigmoid, K("hardsigmoid", {"clamp(x0 / 6.0 + 0.5, 0.0, 1.0)"}))
 
@@ -712,7 +713,7 @@ namespace torch_webgpu::ops
 #define WG_LOGICAL(NAME, EXPR)                                                                    \
     Tensor &logical_##NAME##_out_fn(const Tensor &self, const Tensor &other, Tensor &out)        \
     {                                                                                             \
-        if (!gpu_dtypes_ok({self, other, out}))                                                   \
+        if (!elementwise_dtypes_ok({self, other, out}))                                           \
             return WEBGPU_FALLBACK(logical_##NAME, out)(self, other, out);                        \
         return logical_binary(self, other, out, "logical_" #NAME, EXPR);                          \
     }                                                                                             \
@@ -731,7 +732,7 @@ namespace torch_webgpu::ops
 
         Tensor &logical_not_out_fn(const Tensor &self, Tensor &out)
         {
-            if (!gpu_dtypes_ok({self, out}))
+            if (!elementwise_dtypes_ok({self, out}))
                 return WEBGPU_FALLBACK(logical_not, out)(self, out);
             auto it = at::TensorIteratorConfig()
                           .check_all_same_dtype(false)

@@ -701,8 +701,11 @@ namespace torch_webgpu::kernels
             else
             {
                 wg_red("wg_sum", "t_add(a, b)");
-                wg_red("wg_max", "t_max(a, b)");
-                wg_red("wg_min", "t_min(a, b)");
+                if (op.ct != CT::C64)
+                {
+                    wg_red("wg_max", "t_max(a, b)");
+                    wg_red("wg_min", "t_min(a, b)");
+                }
                 // Hillis-Steele inclusive scan across the workgroup.
                 s << "fn wg_scan(v: T) -> T {\n"
                   << "    red_f[lid] = v;\n    workgroupBarrier();\n"

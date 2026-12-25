@@ -180,6 +180,16 @@ def tie_equivalent(op, sample, actual, expected):
                                    and torch.equal(va.nan_to_num(0), ve.nan_to_num(0)))
 
 
+# Decompositions with vectors of arbitrary sign: only the sign-invariant
+# function of the outputs that PyTorch's own tests differentiate is compared
+# (tests/ops/test_linalg_jacobi.py checks the vectors by reconstruction).
+SIGN_AMBIGUOUS_OPS = {"svd", "linalg.svd", "linalg.eigh"}
+
+
+def comparable(op, sample, out):
+    return sample.output_process_fn_grad(out) if op.name in SIGN_AMBIGUOUS_OPS else out
+
+
 def run_op(op, dtype, max_samples=None):
     """Returns (status, message). status in {pass, fail, error, skip}."""
     if nondeterministic(op):
@@ -199,14 +209,14 @@ def run_op(op, dtype, max_samples=None):
         if random_sample(op, s):
             continue
         try:
-            expected = op(s.input, *s.args, **s.kwargs)
+            expected = comparable(op, s, op(s.input, *s.args, **s.kwargs))
         except Exception:  # noqa: BLE001
             continue  # CPU can't run this sample either
         di = to_device(s.input, DEVICE)
         da = to_device(s.args, DEVICE)
         dk = to_device(s.kwargs, DEVICE)
         try:
-            actual = op(di, *da, **dk)
+            actual = comparable(op, s, op(di, *da, **dk))
             compare(actual, expected, atol, rtol)
         except AssertionError as e:
             if tie_equivalent(op, s, actual, expected) or upcast_equivalent(op, s, dtype, actual, atol, rtol):
@@ -245,7 +255,7 @@ def run_op_compiled(op, dtype, max_samples=None):
         if random_sample(op, s) or not _compiled_sample_ok(s):
             continue
         try:
-            expected = op(s.input, *s.args, **s.kwargs)
+            expected = comparable(op, s, op(s.input, *s.args, **s.kwargs))
         except Exception:  # noqa: BLE001
             continue
         args = to_device(s.args, DEVICE)
@@ -256,7 +266,7 @@ def run_op_compiled(op, dtype, max_samples=None):
 
         actual = None
         try:
-            actual = torch.compile(fn, dynamic=False)(to_device(s.input, DEVICE))
+            actual = comparable(op, s, torch.compile(fn, dynamic=False)(to_device(s.input, DEVICE)))
             compare(actual, expected, atol, rtol)
             checked += 1
         except AssertionError as e:
@@ -334,7 +344,7 @@ def run_op_grad(op, dtype=torch.float32, max_samples=None):
             continue
         try:
             cpu_leaves = _leaves([s.input, s.args, s.kwargs], [])
-            expected_out = op(s.input, *s.args, **s.kwargs)
+            expected_out = comparable(op, s, op(s.input, *s.args, **s.kwargs))
             outs = _outputs(expected_out, [])
             if not cpu_leaves or not outs:
                 continue
@@ -348,7 +358,7 @@ def run_op_grad(op, dtype=torch.float32, max_samples=None):
         dk = to_device(s.kwargs, DEVICE)
         try:
             dev_leaves = _leaves([di, da, dk], [])
-            dev_outs = _outputs(op(di, *da, **dk), [])
+            dev_outs = _outputs(comparable(op, s, op(di, *da, **dk)), [])
             if len(dev_outs) != len(outs) or len(dev_leaves) != len(cpu_leaves):
                 return "fail", f"sample {k}: differentiable outputs/inputs differ from CPU"
             actual = _weighted_grads(dev_outs, dev_leaves, [w.to(o.device) for w, o in zip(weights, dev_outs)])

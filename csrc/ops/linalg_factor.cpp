@@ -1,15 +1,21 @@
 // Cholesky, LU, triangular solves, and what follows from them (solve, inv,
-// det, slogdet, lu_solve, cholesky_solve, ...), and QR, for float32.
+// det, slogdet, lu_solve, cholesky_solve, ...), QR, and the eigenvalue and
+// singular value decompositions of small matrices, with pinv, matrix_rank and
+// lstsq, for float32. Cholesky, LU and the solves also for complex64.
 
 #include <ATen/ATen.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/_linalg_det_meta.h>
+#include <ATen/ops/_linalg_eigh_meta.h>
 #include <ATen/ops/_linalg_slogdet_meta.h>
 #include <ATen/ops/_linalg_solve_ex_meta.h>
+#include <ATen/ops/_linalg_svd_meta.h>
 #include <ATen/ops/linalg_qr_meta.h>
 #include <ATen/ops/linalg_cholesky_ex_meta.h>
+#include <ATen/ops/linalg_matrix_rank_native.h>
+#include <ATen/ops/linalg_pinv_native.h>
 #include <ATen/ops/linalg_inv_ex_meta.h>
 #include <ATen/ops/linalg_lu_factor_ex_meta.h>
 #include <ATen/ops/linalg_lu_meta.h>
@@ -36,15 +42,28 @@ namespace torch_webgpu::ops
             return true;
         }
 
-        bool lu_ok(const Tensor &a) { return ok({a}) && a.dim() >= 2 && std::max(a.size(-1), a.size(-2)) <= kernels::max_lu_rows(); }
+        // Also complex64, all of the same dtype.
+        bool ok_c(std::initializer_list<std::reference_wrapper<const Tensor>> ts)
+        {
+            for (const Tensor &t : ts)
+                if (!is_webgpu(t) || t.scalar_type() != at::kComplexFloat || t.numel() == 0)
+                    return ok(ts);
+            return true;
+        }
+
+        bool lu_ok(const Tensor &a) { return ok_c({a}) && a.dim() >= 2 && std::max(a.size(-1), a.size(-2)) <= kernels::max_lu_rows(a.is_complex()); }
 
         int64_t batches(at::IntArrayRef sizes, int64_t matrix_dims = 2)
         {
             return c10::multiply_integers(sizes.slice(0, sizes.size() - matrix_dims));
         }
 
-        // [B, m, n] view (or copy) of t.
-        Tensor flat(const Tensor &t) { return t.reshape({batches(t.sizes()), t.size(-2), t.size(-1)}); }
+        // [B, m, n] view (or copy) of t. The kernels don't know lazy conjugates.
+        Tensor flat(const Tensor &t_)
+        {
+            const Tensor t = t_.resolve_conj();
+            return t.reshape({batches(t.sizes()), t.size(-2), t.size(-1)});
+        }
 
         // A fresh contiguous [B, m, n] copy of t to factor in place.
         Tensor work(const Tensor &t)
@@ -105,12 +124,14 @@ namespace torch_webgpu::ops
             kernels::apply_pivots(x, pivots, true);
         }
 
-        // Solves op(A) X = b, or X op(A) = b if !left.
+        // Solves op(A) X = b, or X op(A) = b if !left. The adjoint is solved as
+        // A^T conj(X) = conj(b).
         Tensor lu_solve(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint)
         {
-            Tensor x = work(left ? b : b.mT());
+            auto conj = [&](const Tensor &t) { return adjoint ? t.conj() : t; };
+            Tensor x = work(conj(left ? b : b.mT()));
             lu_solve_inplace(lu, pivots, x, left ? adjoint : !adjoint);
-            return left ? x : x.transpose(1, 2);
+            return conj(left ? x : x.transpose(1, 2));
         }
 
         Tensor triangular(const Tensor &t, const Tensor &b, bool upper, bool left, bool unit)
@@ -134,17 +155,17 @@ namespace torch_webgpu::ops
         // ------------------------------------------------------- cholesky
         void cholesky_ex_impl(const Tensor &a, bool upper, bool check, const Tensor &l, const Tensor &info)
         {
-            Tensor w = work(upper ? a.mT() : a), i = ints({w.size(0)}, a);
+            Tensor w = work(upper ? a.mH() : a), i = ints({w.size(0)}, a);
             kernels::cholesky_inplace(w, i);
             w = w.tril();
-            put(l, upper ? w.transpose(1, 2) : w);
+            put(l, upper ? w.transpose(1, 2).conj() : w);
             put(info, i);
             if (check)
                 at::_linalg_check_errors(info, "linalg.cholesky_ex", a.dim() == 2);
         }
         std::tuple<Tensor, Tensor> cholesky_ex_fn(const Tensor &a, bool upper, bool check)
         {
-            if (!ok({a}))
+            if (!ok_c({a}))
                 return WEBGPU_FALLBACK0(linalg_cholesky_ex)(a, upper, check);
             Functional<at::meta::structured_linalg_cholesky_ex, 2> op;
             op.meta(a, upper, check);
@@ -153,7 +174,7 @@ namespace torch_webgpu::ops
         }
         std::tuple<Tensor &, Tensor &> cholesky_ex_out_fn(const Tensor &a, bool upper, bool check, Tensor &l, Tensor &info)
         {
-            if (!ok({a}))
+            if (!ok_c({a}))
                 return WEBGPU_FALLBACK(linalg_cholesky_ex, L)(a, upper, check, l, info);
             Out<at::meta::structured_linalg_cholesky_ex, 2> op(l, info);
             op.meta(a, upper, check);
@@ -165,14 +186,14 @@ namespace torch_webgpu::ops
         // (L L^T)^-1 b, or (U^T U)^-1 b.
         Tensor cholesky_solve_with(const Tensor &factor, const Tensor &b, bool upper)
         {
-            Tensor l = flat(upper ? factor.mT() : factor), x = work(b);
+            Tensor l = flat(upper ? factor.mH() : factor).resolve_conj(), x = work(b);
             kernels::solve_triangular_inplace(l, x, true, false);
-            kernels::solve_triangular_inplace(l.transpose(1, 2), x, false, false);
+            kernels::solve_triangular_inplace(l.transpose(1, 2).conj().resolve_conj(), x, false, false);
             return x;
         }
         Tensor cholesky_solve_helper_fn(const Tensor &b, const Tensor &a, bool upper)
         {
-            if (!ok({a, b}))
+            if (!ok_c({a, b}))
                 return WEBGPU_FALLBACK0(_cholesky_solve_helper)(b, a, upper);
             Tensor out = column_major(b.sizes(), b);
             put(out, cholesky_solve_with(a, b, upper));
@@ -180,7 +201,7 @@ namespace torch_webgpu::ops
         }
         Tensor cholesky_inverse_fn(const Tensor &a, bool upper)
         {
-            if (!ok({a}) || a.dim() < 2 || a.size(-1) != a.size(-2))
+            if (!ok_c({a}) || a.dim() < 2 || a.size(-1) != a.size(-2))
                 return WEBGPU_FALLBACK0(cholesky_inverse)(a, upper);
             Tensor out = column_major(a.sizes(), a);
             put(out, cholesky_solve_with(a, at::eye(a.size(-1), a.options()).expand(a.sizes()), upper));
@@ -197,7 +218,7 @@ namespace torch_webgpu::ops
         // ----------------------------------------------- triangular solves
         Tensor solve_triangular_fn(const Tensor &a, const Tensor &b, bool upper, bool left, bool unit)
         {
-            if (!ok({a, b}))
+            if (!ok_c({a, b}))
                 return WEBGPU_FALLBACK0(linalg_solve_triangular)(a, b, upper, left, unit);
             at::native::checkInputsSolver(a, b, left, "linalg.solve_triangular");
             auto [bb, ab] = at::native::_linalg_broadcast_batch_dims(b, a, /*don't check errors*/ nullptr);
@@ -222,7 +243,7 @@ namespace torch_webgpu::ops
         }
         std::tuple<Tensor, Tensor> triangular_solve_fn(const Tensor &b, const Tensor &a, bool upper, bool transpose, bool unit)
         {
-            if (!ok({a, b}))
+            if (!ok_c({a, b}))
                 return WEBGPU_FALLBACK0(triangular_solve)(b, a, upper, transpose, unit);
             Functional<at::meta::structured_triangular_solve, 2> op;
             op.meta(b, a, upper, transpose, unit);
@@ -232,7 +253,7 @@ namespace torch_webgpu::ops
         std::tuple<Tensor &, Tensor &> triangular_solve_out_fn(const Tensor &b, const Tensor &a, bool upper, bool transpose, bool unit,
                                                                Tensor &x, Tensor &m)
         {
-            if (!ok({a, b}))
+            if (!ok_c({a, b}))
                 return WEBGPU_FALLBACK(triangular_solve, X)(b, a, upper, transpose, unit, x, m);
             Out<at::meta::structured_triangular_solve, 2> op(x, m);
             op.meta(b, a, upper, transpose, unit);
@@ -317,7 +338,7 @@ namespace torch_webgpu::ops
 
         std::tuple<Tensor, Tensor, Tensor> lu_unpack_fn(const Tensor &lu, const Tensor &pivots, bool data, bool perm)
         {
-            if (!ok({lu}) || !is_webgpu(pivots))
+            if (!ok_c({lu}) || !is_webgpu(pivots))
                 return WEBGPU_FALLBACK0(lu_unpack)(lu, pivots, data, perm);
             Functional<at::meta::structured_lu_unpack, 3> op;
             op.meta(lu, pivots, data, perm);
@@ -327,7 +348,7 @@ namespace torch_webgpu::ops
         std::tuple<Tensor &, Tensor &, Tensor &> lu_unpack_out_fn(const Tensor &lu, const Tensor &pivots, bool data, bool perm, Tensor &p,
                                                                   Tensor &l, Tensor &u)
         {
-            if (!ok({lu}) || !is_webgpu(pivots))
+            if (!ok_c({lu}) || !is_webgpu(pivots))
                 return WEBGPU_FALLBACK(lu_unpack, out)(lu, pivots, data, perm, p, l, u);
             Out<at::meta::structured_lu_unpack, 3> op(p, l, u);
             op.meta(lu, pivots, data, perm);
@@ -346,7 +367,7 @@ namespace torch_webgpu::ops
         }
         Tensor lu_solve_fn(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint)
         {
-            if (!ok({lu, b}) || !is_webgpu(pivots))
+            if (!ok_c({lu, b}) || !is_webgpu(pivots))
                 return WEBGPU_FALLBACK0(linalg_lu_solve)(lu, pivots, b, left, adjoint);
             Functional<at::meta::structured_linalg_lu_solve> op;
             op.meta(lu, pivots, b, left, adjoint);
@@ -355,7 +376,7 @@ namespace torch_webgpu::ops
         }
         Tensor &lu_solve_out_fn(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint, Tensor &out)
         {
-            if (!ok({lu, b}) || !is_webgpu(pivots))
+            if (!ok_c({lu, b}) || !is_webgpu(pivots))
                 return WEBGPU_FALLBACK(linalg_lu_solve, out)(lu, pivots, b, left, adjoint, out);
             Out<at::meta::structured_linalg_lu_solve> op(out);
             op.meta(lu, pivots, b, left, adjoint);
@@ -389,7 +410,7 @@ namespace torch_webgpu::ops
         }
         std::tuple<Tensor, Tensor, Tensor, Tensor> solve_ex_fn(const Tensor &a, const Tensor &b, bool left, bool check)
         {
-            if (!lu_ok(a) || !ok({b}))
+            if (!lu_ok(a) || !ok_c({a, b}))
                 return WEBGPU_FALLBACK0(_linalg_solve_ex)(a, b, left, check);
             Functional<at::meta::structured__linalg_solve_ex, 4> op;
             op.meta(a, b, left, check);
@@ -400,7 +421,7 @@ namespace torch_webgpu::ops
         std::tuple<Tensor &, Tensor &, Tensor &, Tensor &> solve_ex_out_fn(const Tensor &a, const Tensor &b, bool left, bool check, Tensor &x,
                                                                            Tensor &lu, Tensor &pivots, Tensor &info)
         {
-            if (!lu_ok(a) || !ok({b}))
+            if (!lu_ok(a) || !ok_c({a, b}))
                 return WEBGPU_FALLBACK(_linalg_solve_ex, result)(a, b, left, check, x, lu, pivots, info);
             Out<at::meta::structured__linalg_solve_ex, 4> op(x, lu, pivots, info);
             op.meta(a, b, left, check);
@@ -437,11 +458,11 @@ namespace torch_webgpu::ops
             return {inverse, info};
         }
 
-        // The LU that det and slogdet return is that of A^T when A is
+        // The LU that det and slogdet return is that of A^T when A is real and
         // contiguous; their backward formulas rely on this.
         Lu det_factor(const Tensor &a, const Tensor &lu, const Tensor &pivots)
         {
-            Lu f = factor(a.is_contiguous() ? a.mT() : a);
+            Lu f = factor(a.is_contiguous() && !a.is_complex() ? a.mT() : a);
             put(lu, f.lu);
             put(pivots, f.pivots);
             return f;
@@ -533,6 +554,9 @@ namespace torch_webgpu::ops
             i.diagonal(0, 1, 2).fill_(1);
             return i;
         }
+
+        // One large matrix (or a few) is faster through the CPU.
+        bool qr_pays(const Tensor &a) { return batches(a.sizes()) >= 8 || a.size(-1) * a.size(-2) <= 16384; }
 
         // The first `cols` columns of Q.
         Tensor form_q(const Qr &f, int64_t cols)
@@ -629,6 +653,326 @@ namespace torch_webgpu::ops
             op.finish();
             return {q, r};
         }
+
+        // ----------------------------------------------------- eigh, svd
+        constexpr int64_t kMaxJacobi = 64;
+        // Large matrices, and medium ones that are few, are faster through
+        // the CPU.
+        bool jacobi_ok(const Tensor &a)
+        {
+            const int64_t n = std::min(a.size(-1), a.size(-2));
+            return n <= kMaxJacobi / 2 || (n <= kMaxJacobi && batches(a.sizes()) >= 16);
+        }
+
+        void check_finite(const Tensor &info, const char *name, at::IntArrayRef a_sizes)
+        {
+            at::_linalg_check_errors(info.reshape(a_sizes.slice(0, a_sizes.size() - 2)), name, a_sizes.size() == 2);
+        }
+
+        bool eigh_ok(const Tensor &a)
+        {
+            return ok({a}) && a.dim() >= 2 && a.size(-1) == a.size(-2) && jacobi_ok(a) && kernels::jacobi_fits(a.size(-1), a.size(-1), false);
+        }
+        void eigh_impl(const Tensor &a, std::string_view uplo, bool compute_v, const Tensor &w, const Tensor &v)
+        {
+            const bool upper = uplo == "U" || uplo == "u";
+            const Tensor x = flat(upper ? a.mT() : a), info = ints({x.size(0)}, a);
+            const Tensor wf = at::empty({x.size(0), x.size(1)}, a.options()), vf = compute_v ? at::empty(x.sizes(), a.options()) : Tensor();
+            kernels::jacobi_eigh(x, wf, vf, info);
+            check_finite(info, "linalg.eigh", a.sizes());
+            put(w, wf);
+            if (compute_v)
+                put(v, vf);
+        }
+        std::tuple<Tensor, Tensor> eigh_fn(const Tensor &a, std::string_view uplo, bool compute_v)
+        {
+            if (!eigh_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_eigh)(a, uplo, compute_v);
+            Functional<at::meta::structured__linalg_eigh, 2> op;
+            op.meta(a, uplo, compute_v);
+            eigh_impl(a, uplo, compute_v, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> eigh_out_fn(const Tensor &a, std::string_view uplo, bool compute_v, Tensor &w, Tensor &v)
+        {
+            if (!eigh_ok(a))
+                return WEBGPU_FALLBACK(_linalg_eigh, eigenvalues)(a, uplo, compute_v, w, v);
+            Out<at::meta::structured__linalg_eigh, 2> op(w, v);
+            op.meta(a, uplo, compute_v);
+            eigh_impl(a, uplo, compute_v, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {w, v};
+        }
+
+        struct Svd
+        {
+            Tensor u, s, v; // [B, m, k], [B, k], [B, n, k]; k = min(m, n)
+        };
+        // full: the k columns of u (v if m < n) are extended to a square matrix.
+        Svd small_svd(const Tensor &a, bool uv, bool full, const Tensor &info)
+        {
+            const int64_t B = a.size(0), m = a.size(1), n = a.size(2);
+            if (m < n)
+            {
+                Svd t = small_svd(a.transpose(1, 2), uv, full, info);
+                return {t.v, t.s, t.u};
+            }
+            full = full && uv && m > n;
+            Svd r;
+            r.s = at::empty({B, n}, a.options());
+            if (uv)
+                r.v = at::empty({B, n, n}, a.options());
+            if (!full && m <= 2 * n && kernels::jacobi_fits(m, n, uv))
+            {
+                if (uv)
+                    r.u = at::empty({B, m, n}, a.options());
+                kernels::jacobi_svd(a, r.s, r.u, r.v, info);
+                return r;
+            }
+            // Tall: those of R in A = Q R.
+            const Qr f = qr_factor(a);
+            const Tensor ur = uv ? identity(B, m, full ? m : n, a) : Tensor();
+            kernels::jacobi_svd(f.a.narrow(1, 0, n).triu(), r.s, uv ? ur.narrow(1, 0, n).narrow(2, 0, n) : ur, r.v, info);
+            if (uv)
+                kernels::apply_reflectors(f.a, f.tau, ur, false);
+            r.u = ur;
+            return r;
+        }
+        bool svd_ok(const Tensor &a)
+        {
+            const int64_t n = std::min(a.size(-1), a.size(-2));
+            return qr_ok(a) && qr_pays(a) && jacobi_ok(a) && kernels::jacobi_fits(n, n, true);
+        }
+        void svd_impl(const Tensor &a, bool full, bool uv, const Tensor &u, const Tensor &s, const Tensor &vh)
+        {
+            const Tensor x = flat(a), info = ints({x.size(0)}, a);
+            const Svd r = small_svd(x, uv, full, info);
+            check_finite(info, "linalg.svd", a.sizes());
+            put(s, r.s);
+            if (uv)
+            {
+                put(u, r.u);
+                put(vh, r.v.transpose(1, 2));
+            }
+        }
+        std::tuple<Tensor, Tensor, Tensor> svd_fn(const Tensor &a, bool full, bool uv, std::optional<std::string_view> driver)
+        {
+            if (!svd_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_svd)(a, full, uv, driver);
+            Functional<at::meta::structured__linalg_svd, 3> op;
+            op.meta(a, full, uv, driver);
+            svd_impl(a, full, uv, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> svd_out_fn(const Tensor &a, bool full, bool uv, std::optional<std::string_view> driver, Tensor &u,
+                                                            Tensor &s, Tensor &vh)
+        {
+            if (!svd_ok(a))
+                return WEBGPU_FALLBACK(_linalg_svd, U)(a, full, uv, driver, u, s, vh);
+            Out<at::meta::structured__linalg_svd, 3> op(u, s, vh);
+            op.meta(a, full, uv, driver);
+            svd_impl(a, full, uv, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2));
+            op.finish();
+            return {u, s, vh};
+        }
+
+        // --------------------------------------------- pinv, matrix_rank
+        // As in ATen, whose float64 tolerances would run on the CPU.
+        // Tolerance of each matrix, given its singular values.
+        Tensor tolerance(const Tensor &s, const std::optional<Tensor> &atol, const std::optional<Tensor> &rtol, const Tensor &a, const char *name)
+        {
+            const auto o = s.options();
+            auto get = [&](const std::optional<Tensor> &t)
+            {
+                TORCH_CHECK(!t->is_complex(), name, ": tolerance tensor of complex type is not supported.");
+                return t->to(o);
+            };
+            const Tensor largest = s.amax(-1);
+            const double eps = std::numeric_limits<float>::epsilon() * std::max(a.size(-1), a.size(-2));
+            Tensor r;
+            if (rtol)
+                r = get(rtol) * largest;
+            else if (atol)
+                r = at::where(get(atol) > 0, at::zeros({}, o), at::full({}, eps, o)) * largest;
+            else
+                return largest * eps;
+            return atol ? at::maximum(get(atol), r) : r;
+        }
+        std::optional<Tensor> scalar_tolerance(const std::optional<double> &t, const Tensor &a)
+        {
+            return t ? std::optional<Tensor>(at::full({}, *t, a.options().dtype(at::toRealValueType(a.scalar_type())))) : std::nullopt;
+        }
+        bool pinv_ok(const Tensor &a, bool hermitian)
+        {
+            return ok({a}) && a.dim() >= 2 && (!hermitian || a.size(-1) == a.size(-2));
+        }
+
+        Tensor pinv_fn(const Tensor &a, const std::optional<Tensor> &atol, const std::optional<Tensor> &rtol, bool hermitian)
+        {
+            if (!pinv_ok(a, hermitian))
+                return at::native::linalg_pinv(a, atol, rtol, hermitian);
+            Tensor u, s, vh;
+            if (hermitian)
+                std::tie(s, u) = at::linalg_eigh(a);
+            else
+                std::tie(u, s, vh) = at::linalg_svd(a, false);
+            const Tensor size = s.abs(), tol = tolerance(size, atol, rtol, a, "torch.linalg.pinv").unsqueeze(-1);
+            const Tensor inverse = at::where(size > tol, s.reciprocal(), at::zeros({}, s.options())).unsqueeze(-2);
+            return at::matmul((hermitian ? u : vh.mT()) * inverse, u.mT());
+        }
+
+        Tensor matrix_rank_tensor_fn(const Tensor &a, const std::optional<Tensor> &atol, const std::optional<Tensor> &rtol, bool hermitian)
+        {
+            if (!pinv_ok(a, hermitian))
+                return at::native::linalg_matrix_rank(a, atol, rtol, hermitian);
+            const Tensor s = hermitian ? at::linalg_eigvalsh(a).abs() : at::linalg_svdvals(a);
+            return (s > tolerance(s, atol, rtol, a, "torch.linalg.matrix_rank").unsqueeze(-1)).sum(-1);
+        }
+        Tensor matrix_rank_float_fn(const Tensor &a, std::optional<double> atol, std::optional<double> rtol, bool hermitian)
+        {
+            return matrix_rank_tensor_fn(a, scalar_tolerance(atol, a), scalar_tolerance(rtol, a), hermitian);
+        }
+        // (numpy's signature: tol is absolute)
+        Tensor matrix_rank_tol_fn(const Tensor &a, double tol, bool hermitian) { return matrix_rank_float_fn(a, tol, 0.0, hermitian); }
+        Tensor matrix_rank_tol_tensor_fn(const Tensor &a, const Tensor &tol, bool hermitian)
+        {
+            return matrix_rank_tensor_fn(a, tol, at::zeros({}, a.options().dtype(at::kFloat)), hermitian);
+        }
+
+        void register_matrix_rank(torch::Library &m)
+        {
+            m.impl("linalg_matrix_rank.atol_rtol_tensor", TORCH_FN(matrix_rank_tensor_fn));
+            m.impl("linalg_matrix_rank.atol_rtol_float", TORCH_FN(matrix_rank_float_fn));
+            m.impl("linalg_matrix_rank", TORCH_FN(matrix_rank_tol_fn));
+            m.impl("linalg_matrix_rank.tol_tensor", TORCH_FN(matrix_rank_tol_tensor_fn));
+        }
+
+        // --------------------------------------------------------- lstsq
+        struct Lstsq
+        {
+            Tensor x, residuals, rank, s; // the last three may be undefined
+        };
+        // For matrices of full rank, whatever the driver. a [B, m, n], b [B, m, k].
+        // nullopt if `rcond` is given and a might not have full rank.
+        std::optional<Lstsq> lstsq_qr(const Tensor &a, const Tensor &b, std::optional<double> rcond, bool residuals)
+        {
+            const int64_t m = a.size(1), n = a.size(2), k = std::min(m, n);
+            const Qr f = qr_factor(m >= n ? a : a.transpose(1, 2));
+            const Tensor r = f.a.narrow(1, 0, k);
+            if (rcond)
+            {
+                // The Frobenius norms of R and R^-1 bound its condition number.
+                const Tensor t = r.triu(), inverse = triangular(t, identity(a.size(0), k, k, a), true, true, false);
+                const Tensor cond = t.square().sum({1, 2}).sqrt() * inverse.square().sum({1, 2}).sqrt();
+                if (!(cond * *rcond < 1.0).all().item<bool>())
+                    return std::nullopt;
+            }
+            else
+                at::_linalg_check_errors((r.diagonal(0, 1, 2).eq(0).to(at::kInt) * at::arange(k, 0, -1, a.options().dtype(at::kInt))).amax(-1).neg_().add_(k + 1).remainder_(k + 1),
+                                         "torch.linalg.lstsq", a.size(0) <= 1);
+            Lstsq out;
+            if (m >= n)
+            {
+                const Tensor c = work(b);
+                kernels::apply_reflectors(f.a, f.tau, c, /*transpose=*/true);
+                out.x = triangular(r, c.narrow(1, 0, n), true, true, false);
+                if (residuals)
+                    out.residuals = c.narrow(1, n, m - n).square().sum(1);
+                return out;
+            }
+            // The solution of least norm: A = R^T Q^T.
+            out.x = at::zeros({a.size(0), n, b.size(2)}, a.options());
+            out.x.narrow(1, 0, m).copy_(triangular(r.transpose(1, 2), b, false, true, false));
+            kernels::apply_reflectors(f.a, f.tau, out.x, false);
+            return out;
+        }
+        // Of least norm, for any rank. a [Ba, m, n], b [B, m, k], Ba = B or 1.
+        Lstsq lstsq_svd(const Tensor &a, const Tensor &b, double rcond, bool residuals)
+        {
+            const Tensor info = ints({a.size(0)}, a);
+            const Svd f = small_svd(a, true, false, info);
+            at::_linalg_check_errors(info, "torch.linalg.lstsq", a.size(0) <= 1);
+            const Tensor used = f.s > f.s.amax(-1, true) * rcond;
+            Lstsq out;
+            out.s = f.s;
+            out.rank = used.sum(-1);
+            out.x = at::matmul(f.v, at::where(used, f.s.reciprocal(), at::zeros({}, f.s.options())).unsqueeze(-1) * at::matmul(f.u.transpose(1, 2), b));
+            if (residuals && (out.rank == a.size(2)).all().item<bool>())
+                out.residuals = (b - at::matmul(a, out.x)).square().sum(1);
+            return out;
+        }
+
+        std::tuple<Tensor &, Tensor &, Tensor &, Tensor &> lstsq_out_fn(const Tensor &a, const Tensor &b, std::optional<double> rcond_opt,
+                                                                        std::optional<std::string_view> driver, Tensor &x, Tensor &residuals,
+                                                                        Tensor &rank, Tensor &s)
+        {
+            const std::string d(driver.value_or("gelsy"));
+            const bool svd_driver = d == "gelss" || d == "gelsd";
+            bool usable = qr_ok(a) && ok({b}) && b.dim() >= 1 && b.dim() <= a.dim() && b.dim() + 1 >= a.dim() && (d == "gels" || d == "gelsy" || svd_driver);
+            // One right-hand side per matrix, or a matrix of them?
+            const bool vector = usable && at::native::linalg_solve_is_vector_rhs(a, b);
+            const Tensor bm = vector ? b.unsqueeze(-1) : b;
+            usable = usable && bm.dim() == a.dim() && bm.size(-2) == a.size(-2) && x.scalar_type() == at::kFloat &&
+                     residuals.scalar_type() == at::kFloat && s.scalar_type() == at::kFloat && rank.scalar_type() == at::kLong;
+            const auto a_batch = a.sizes().slice(0, std::max<int64_t>(a.dim() - 2, 0));
+            std::optional<Lstsq> r;
+            std::vector<int64_t> batch;
+            if (usable)
+            {
+                batch = at::infer_size(a_batch, bm.sizes().slice(0, bm.dim() - 2));
+                const int64_t m = a.size(-2), n = a.size(-1);
+                const double rcond = rcond_opt && *rcond_opt > 0 ? *rcond_opt : std::numeric_limits<float>::epsilon() * std::max(m, n);
+                auto expanded = [&](const Tensor &t)
+                {
+                    auto shape = batch;
+                    shape.push_back(t.size(-2));
+                    shape.push_back(t.size(-1));
+                    return flat(t.expand(shape));
+                };
+                const bool wants_residuals = m > n && d != "gelsy";
+                if (qr_pays(a) && (d == "gels" || (!svd_ok(a) && d == "gelsy")))
+                {
+                    r = lstsq_qr(expanded(a), expanded(bm), d == "gels" ? std::nullopt : std::optional<double>(rcond), wants_residuals);
+                    if (r && d == "gelsy")
+                        r->rank = at::full({batches(a.sizes())}, std::min(m, n), a.options().dtype(at::kLong));
+                }
+                else if (svd_ok(a) && d != "gels")
+                {
+                    const bool same = a_batch.equals(batch);
+                    r = lstsq_svd(same || a_batch.empty() ? flat(a) : expanded(a), expanded(bm), rcond, wants_residuals);
+                    if (!same && !a_batch.empty())
+                    {
+                        // Rank and singular values of the unexpanded matrices.
+                        auto first = [&](const Tensor &t, at::IntArrayRef rest)
+                        {
+                            auto shape = batch;
+                            shape.insert(shape.end(), rest.begin(), rest.end());
+                            Tensor v = t.reshape(shape);
+                            for (size_t i = 0; i < a_batch.size(); ++i)
+                                v = v.narrow(static_cast<int64_t>(i), 0, a_batch[i]);
+                            return v;
+                        };
+                        r->rank = first(r->rank, {});
+                        r->s = first(r->s, r->s.sizes().slice(1));
+                    }
+                }
+            }
+            if (!r)
+                return WEBGPU_FALLBACK(linalg_lstsq, out)(a, b, rcond_opt, driver, x, residuals, rank, s);
+            auto write = [](Tensor &out, const Tensor &value, at::IntArrayRef lead, at::IntArrayRef rest)
+            {
+                auto shape = lead.vec();
+                shape.insert(shape.end(), rest.begin(), rest.end());
+                at::native::resize_output(out, value.defined() ? at::IntArrayRef(shape) : at::IntArrayRef({0}));
+                if (value.defined())
+                    out.copy_(value.reshape(shape));
+            };
+            write(x, r->x, batch, vector ? r->x.sizes().slice(1, 1) : r->x.sizes().slice(1));
+            write(residuals, r->residuals, batch, bm.sizes().slice(bm.dim() - 1));
+            write(rank, r->rank, a_batch, {});
+            write(s, svd_driver ? r->s : Tensor(), a_batch, r->s.defined() ? r->s.sizes().slice(r->s.dim() - 1) : at::IntArrayRef());
+            return {x, residuals, rank, s};
+        }
     }
 
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
@@ -666,5 +1010,15 @@ namespace torch_webgpu::ops
         m.impl("ormqr.out", TORCH_FN(ormqr_out_fn));
         m.impl("linalg_qr", TORCH_FN(qr_fn));
         m.impl("linalg_qr.out", TORCH_FN(qr_out_fn));
+        m.impl("_linalg_eigh", TORCH_FN(eigh_fn));
+        m.impl("_linalg_eigh.eigenvalues", TORCH_FN(eigh_out_fn));
+        m.impl("_linalg_svd", TORCH_FN(svd_fn));
+        m.impl("_linalg_svd.U", TORCH_FN(svd_out_fn));
+        m.impl("linalg_pinv.atol_rtol_tensor", TORCH_FN(pinv_fn));
+        register_matrix_rank(m);
+        m.impl("linalg_lstsq.out", TORCH_FN(lstsq_out_fn));
     }
+
+    // Composite in ATen: torch.compile should see the operators inside.
+    TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m) { register_matrix_rank(m); }
 }

@@ -20,20 +20,48 @@ namespace torch_webgpu::kernels
         void run(const char *label, const std::vector<Operand> &ops, const std::vector<int64_t> &args, const core::Grid &grid,
                  const std::string &body, const std::string &variant = "")
         {
-            run_shader(label, ops, args, grid, "const NB = " + std::to_string(NB) + "u;\n" + body, variant);
+            run_shader(label, ops, args, grid, "const NB = " + std::to_string(NB) + "u;\n" + body, variant + "|" + ops[0].type);
         }
 
-        // Inverse of the lower triangle in workgroup array `a` into `x`,
-        // one invocation per column; then stored to inv[item].
+        // The element type T of a kernel, with its arithmetic. t_abs only
+        // orders pivots: |re| + |im| for complex numbers, as in LAPACK.
+        const char *element(const Tensor &t) { return t.is_complex() ? "c64" : "f32"; }
+        std::string arithmetic(const Tensor &t)
+        {
+            return t.is_complex() ? R"(alias T = vec2<f32>;
+const ONE = vec2<f32>(1.0, 0.0);
+fn t_mul(a: T, b: T) -> T { return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+fn t_conj(a: T) -> T { return vec2<f32>(a.x, -a.y); }
+fn t_real(a: T) -> f32 { return a.x; }
+fn t_abs(a: T) -> f32 { return abs(a.x) + abs(a.y); }
+fn t_div(a: T, b: T) -> T {
+    // Scaled: |b|^2 might overflow.
+    let m = max(abs(b.x), abs(b.y));
+    let d = b / m;
+    return t_mul(a / m, t_conj(d)) / dot(d, d);
+}
+)"
+                                  : R"(alias T = f32;
+const ONE = 1.0;
+fn t_mul(a: T, b: T) -> T { return a * b; }
+fn t_conj(a: T) -> T { return a; }
+fn t_real(a: T) -> f32 { return a; }
+fn t_abs(a: T) -> f32 { return abs(a); }
+fn t_div(a: T, b: T) -> T { return a / b; }
+)";
+        }
+
+        // Inverse of the lower triangle in workgroup array `a`: each
+        // invocation computes a column `x`; then stored to inv[item].
         const char *kInvertBlock = R"(
 fn invert_column(c: u32, s: u32, unit: bool) {
     for (var i = 0u; i < NB; i++) {
-        var v = select(0.0, 1.0, i == c);
+        var v = select(T(), ONE, i == c);
         if (i < s && c < s && i >= c) {
-            for (var k = c; k < i; k++) { v -= a[i * NB + k] * x[k * NB + c]; }
-            if (!unit) { v = v / a[i * NB + i]; }
+            for (var k = c; k < i; k++) { v -= t_mul(a[i * NB + k], x[k]); }
+            if (!unit) { v = t_div(v, a[i * NB + i]); }
         }
-        x[i * NB + c] = v;
+        x[i] = v;
     }
 }
 )";
@@ -41,8 +69,8 @@ fn invert_column(c: u32, s: u32, unit: bool) {
         // Factors the block at (k, k) of size s; its inverse goes to inv.
         void potrf_block(const Tensor &w, int64_t k, int64_t s, const Tensor &inv, const Tensor &info)
         {
-            run("cholesky_block", {{w, "w", "f32", true}, {inv, "inv", "f32", true}, {info, "info", "i32", true}}, {w.size(0), k, s},
-                per_workgroup(w.size(0)), std::string("var<workgroup> a: array<f32, 1024>;\nvar<workgroup> x: array<f32, 1024>;\nvar<workgroup> bad: u32;\n") + kInvertBlock + R"(
+            run("cholesky_block", {{w, "w", element(w), true}, {inv, "inv", element(w), true}, {info, "info", "i32", true}}, {w.size(0), k, s},
+                per_workgroup(w.size(0)), arithmetic(w) + "var<workgroup> a: array<T, 1024>;\nvar<private> x: array<T, NB>;\nvar<workgroup> bad: u32;\n" + kInvertBlock + R"(
 @compute @workgroup_size(NB)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let b = wid.x + wid.y * P.row;
@@ -53,21 +81,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     workgroupBarrier();
     for (var j = 0u; j < s; j++) {
         if (lid == 0u && bad == 0u) {
-            let d = a[j * NB + j];
-            if (d <= 0.0 || (bitcast<u32>(d) & 0x7fffffffu) > 0x7f800000u) { bad = j + 1u; } else { a[j * NB + j] = sqrt(d); }
+            let d = t_real(a[j * NB + j]);
+            if (d <= 0.0 || (bitcast<u32>(d) & 0x7fffffffu) > 0x7f800000u) { bad = j + 1u; } else { a[j * NB + j] = ONE * sqrt(d); }
         }
         workgroupBarrier();
         let ok = bad == 0u;
-        if (ok && lid > j && lid < s) { a[lid * NB + j] /= a[j * NB + j]; }
+        if (ok && lid > j && lid < s) { a[lid * NB + j] /= t_real(a[j * NB + j]); }
         workgroupBarrier();
         if (ok && lid > j && lid < s) {
             let l = a[lid * NB + j];
-            for (var c = j + 1u; c <= lid; c++) { a[lid * NB + c] -= l * a[c * NB + j]; }
+            for (var c = j + 1u; c <= lid; c++) { a[lid * NB + c] -= t_mul(l, t_conj(a[c * NB + j])); }
         }
         workgroupBarrier();
     }
     invert_column(lid, s, false);
-    for (var i = 0u; i < NB; i++) { inv_st(b, i, lid, x[i * NB + lid]); }
+    for (var i = 0u; i < NB; i++) { inv_st(b, i, lid, x[i]); }
     if (lid < s) { for (var j = 0u; j <= lid; j++) { w_st(b, k0 + lid, k0 + j, a[lid * NB + j]); } }
     if (lid == 0u && bad != 0u && info_ld(b, 0u, 0u) == 0) { info_st(b, 0u, 0u, i32(k0 + bad)); }
 }
@@ -79,8 +107,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         void invert_blocks(const Tensor &t, const Tensor &inv, int64_t first, int64_t count, bool unit)
         {
             const int64_t B = t.size(0), n = std::min(t.size(1), t.size(2));
-            run("triangular_block_inverse", {{t, "t", "f32", false}, {inv.flatten(2), "inv", "f32", true}}, {B, first, count, n, unit},
-                per_workgroup(B * count), std::string("var<workgroup> a: array<f32, 1024>;\nvar<workgroup> x: array<f32, 1024>;\n") + kInvertBlock + R"(
+            run("triangular_block_inverse", {{t, "t", element(t), false}, {inv.flatten(2), "inv", element(t), true}}, {B, first, count, n, unit},
+                per_workgroup(B * count), arithmetic(t) + "var<workgroup> a: array<T, 1024>;\nvar<private> x: array<T, NB>;\n" + kInvertBlock + R"(
 @compute @workgroup_size(NB)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let item = wid.x + wid.y * P.row;
@@ -92,18 +120,33 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (lid < s) { for (var j = 0u; j <= lid; j++) { a[lid * NB + j] = t_ld(b, k0 + lid, k0 + j); } }
     workgroupBarrier();
     invert_column(lid, s, P.x4 != 0u);
-    for (var i = 0u; i < NB; i++) { inv_st(b, blk, i * NB + lid, x[i * NB + lid]); }
+    for (var i = 0u; i < NB; i++) { inv_st(b, blk, i * NB + lid, x[i]); }
 }
 )");
         }
 
         // Rows each invocation of the panel shader holds in private memory
         // (vec4 x NB / 4 each; WGSL allows 8 KiB).
-        constexpr int64_t kPanelWorkgroup = 256, kMaxPanelRows = 56;
+        constexpr int64_t kPanelWorkgroup = 256, kMaxPanelRows = 56, kMaxComplexPanelRows = 24;
 
         // LU of the panel w[:, k:, k:k+s]; pivots are row numbers of w + 1.
         // Each invocation keeps its rows in private memory; only the pivot
         // row and the row it replaces go through workgroup memory.
+        // Complex numbers are packed two to a vec4.
+        const char *kPackedReal = R"(
+const PER = 4u; // elements per vec4
+const LANE = vec4<u32>(0u, 1u, 2u, 3u);
+fn entry(v: vec4<f32>, i: u32) -> T { return v[i]; }
+fn with_entry(v: vec4<f32>, i: u32, x: T) -> vec4<f32> { var r = v; r[i] = x; return r; }
+fn scaled(l: T, v: vec4<f32>) -> vec4<f32> { return l * v; }
+)";
+        const char *kPackedComplex = R"(
+const PER = 2u;
+const LANE = vec4<u32>(0u, 0u, 1u, 1u);
+fn entry(v: vec4<f32>, i: u32) -> T { return select(v.xy, v.zw, i == 1u); }
+fn with_entry(v: vec4<f32>, i: u32, x: T) -> vec4<f32> { return select(vec4<f32>(x, v.zw), vec4<f32>(v.xy, x), i == 1u); }
+fn scaled(l: T, v: vec4<f32>) -> vec4<f32> { return l.x * v + l.y * vec4<f32>(-v.y, v.x, -v.w, v.z); }
+)";
         void getrf_panel(const Tensor &w, int64_t k, int64_t s, const Tensor &pivots, const Tensor &info, bool pivot)
         {
             const int64_t rows = w.size(1) - k;
@@ -113,10 +156,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             int64_t held = 1; // rows per invocation, rounded to limit the number of pipelines
             while (held * wg < rows)
                 held = held < 8 ? held * 2 : held + 8;
-            TORCH_CHECK(held <= kMaxPanelRows, "torch_webgpu: matrix is too large for LU");
-            run("lu_panel", {{w, "w", "f32", true}, {pivots, "piv", "i32", true}, {info, "info", "i32", true}}, {w.size(0), k, s, rows, pivot},
-                per_workgroup(w.size(0)), "const WG = " + std::to_string(wg) + "u;\nconst HELD = " + std::to_string(held) + "u;\n" + R"(
-const V = NB / 4u;
+            TORCH_CHECK(held * wg <= max_lu_rows(w.is_complex()), "torch_webgpu: matrix is too large for LU");
+            run("lu_panel", {{w, "w", element(w), true}, {pivots, "piv", "i32", true}, {info, "info", "i32", true}}, {w.size(0), k, s, rows, pivot},
+                per_workgroup(w.size(0)), arithmetic(w) + (w.is_complex() ? kPackedComplex : kPackedReal) + "const WG = " + std::to_string(wg) + "u;\nconst HELD = " + std::to_string(held) + "u;\n" + R"(
+const V = NB / PER;
 var<workgroup> best: array<f32, WG>;
 var<workgroup> best_row: array<u32, WG>;
 var<workgroup> pivot_row: u32;
@@ -133,7 +176,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let rows = P.x3;
     for (var h = 0u; h < HELD; h++) {
         let i = lid + h * WG;
-        if (i < rows) { for (var c = 0u; c < s; c++) { a[h * V + c / 4u][c % 4u] = w_ld(b, k0 + i, k0 + c); } }
+        if (i < rows) { for (var c = 0u; c < s; c++) { a[h * V + c / PER] = with_entry(a[h * V + c / PER], c % PER, w_ld(b, k0 + i, k0 + c)); } }
     }
     for (var j = 0u; j < s; j++) {
         // The largest entry of the column (the first one among equals).
@@ -142,7 +185,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             var r = j;
             for (var h = 0u; h < HELD; h++) {
                 let i = lid + h * WG;
-                let e = abs(a[h * V + j / 4u][j % 4u]);
+                let e = t_abs(entry(a[h * V + j / PER], j % PER));
                 if (i >= j && i < rows && e > v) { v = e; r = i; }
             }
             best[lid] = v;
@@ -176,21 +219,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             if (r % WG == lid) { for (var c = 0u; c < V; c++) { a[r / WG * V + c] = dr[c]; } }
             if (j % WG == lid) { for (var c = 0u; c < V; c++) { a[j / WG * V + c] = pr[c]; } }
         }
-        let p = pr[j / 4u][j % 4u];
-        if (p == 0.0) {
+        let p = entry(pr[j / PER], j % PER);
+        if (t_abs(p) == 0.0) {
             if (lid == 0u && bad == 0u) { bad = k0 + j + 1u; }
         } else {
             // Entries of the pivot row right of column j.
             var u: array<vec4<f32>, V>;
-            for (var c = j / 4u; c < V; c++) {
-                u[c] = select(vec4<f32>(0.0), pr[c], vec4<u32>(c * 4u) + vec4<u32>(0u, 1u, 2u, 3u) > vec4<u32>(j));
+            for (var c = j / PER; c < V; c++) {
+                u[c] = select(vec4<f32>(0.0), pr[c], vec4<u32>(c * PER) + LANE > vec4<u32>(j));
             }
             for (var h = 0u; h < HELD; h++) {
                 let i = lid + h * WG;
                 if (i > j && i < rows) {
-                    let l = a[h * V + j / 4u][j % 4u] / p;
-                    for (var c = j / 4u; c < V; c++) { a[h * V + c] -= l * u[c]; }
-                    a[h * V + j / 4u][j % 4u] = l;
+                    let l = t_div(entry(a[h * V + j / PER], j % PER), p);
+                    for (var c = j / PER; c < V; c++) { a[h * V + c] -= scaled(l, u[c]); }
+                    a[h * V + j / PER] = with_entry(a[h * V + j / PER], j % PER, l);
                 }
             }
         }
@@ -198,7 +241,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     }
     for (var h = 0u; h < HELD; h++) {
         let i = lid + h * WG;
-        if (i < rows) { for (var c = 0u; c < s; c++) { w_st(b, k0 + i, k0 + c, a[h * V + c / 4u][c % 4u]); } }
+        if (i < rows) { for (var c = 0u; c < s; c++) { w_st(b, k0 + i, k0 + c, entry(a[h * V + c / PER], c % PER)); } }
     }
     if (lid == 0u && bad != 0u && info_ld(b, 0u, 0u) == 0) { info_st(b, 0u, 0u, i32(bad)); }
 }
@@ -212,7 +255,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             const int64_t cols = x.size(2) - (ex1 - ex0);
             if (cols <= 0 || k1 <= k0)
                 return;
-            run("row_swaps", {{x, "w", "u32", true}, {pivots, "piv", "i32", false}}, {x.size(0), cols, k0, k1, reverse, ex0, ex1 - ex0},
+            run("row_swaps", {{x, "w", x.is_complex() ? "c64" : "u32", true}, {pivots, "piv", "i32", false}}, {x.size(0), cols, k0, k1, reverse, ex0, ex1 - ex0},
                 core::grid_1d(x.size(0) * cols, 64), R"(
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -241,6 +284,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         Tensor product(const Tensor &a, const Tensor &b)
         {
+            if (a.is_complex())
+                return at::bmm(a, b);
             Tensor r = at::empty({a.size(0), a.size(1), b.size(2)}, a.options().memory_format(at::MemoryFormat::Contiguous));
             run_matmul(a, b, r, Tensor(), 0, 1);
             return r;
@@ -296,9 +341,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             const int64_t mid = middle(lo, hi);
             cholesky_range(a, inv, info, lo, mid);
-            trsm(a, inv, a.narrow(1, mid, hi - mid).transpose(1, 2), lo, mid, /*lower=*/true); // A21 L11^-T
+            trsm(a.conj(), inv.conj(), a.narrow(1, mid, hi - mid).transpose(1, 2), lo, mid, /*lower=*/true); // A21 L11^-H
             Tensor l21 = sub(a, mid, hi, lo, mid);
-            sub(a, mid, hi, mid, hi).sub_(product(l21, l21.transpose(1, 2)));
+            sub(a, mid, hi, mid, hi).sub_(product(l21, l21.transpose(1, 2).conj()));
             cholesky_range(a, inv, info, mid, hi);
         }
 
@@ -323,7 +368,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    int64_t max_lu_rows() { return kPanelWorkgroup * kMaxPanelRows; }
+    int64_t max_lu_rows(bool complex) { return kPanelWorkgroup * (complex ? kMaxComplexPanelRows : kMaxPanelRows); }
 
     void cholesky_inplace(const Tensor &a, const Tensor &info)
     {
