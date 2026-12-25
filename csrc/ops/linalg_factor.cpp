@@ -1,0 +1,530 @@
+// Cholesky, LU, triangular solves, and what follows from them (solve, inv,
+// det, slogdet, lu_solve, cholesky_solve, ...) for float32.
+
+#include <ATen/ATen.h>
+#include <ATen/ExpandUtils.h>
+#include <ATen/native/LinearAlgebraUtils.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/_linalg_det_meta.h>
+#include <ATen/ops/_linalg_slogdet_meta.h>
+#include <ATen/ops/_linalg_solve_ex_meta.h>
+#include <ATen/ops/linalg_cholesky_ex_meta.h>
+#include <ATen/ops/linalg_inv_ex_meta.h>
+#include <ATen/ops/linalg_lu_factor_ex_meta.h>
+#include <ATen/ops/linalg_lu_meta.h>
+#include <ATen/ops/linalg_lu_solve_meta.h>
+#include <ATen/ops/lu_unpack_meta.h>
+#include <ATen/ops/triangular_solve_meta.h>
+#include <torch/library.h>
+
+#include "kernels/factor.h"
+#include "ops/common.h"
+
+namespace torch_webgpu::ops
+{
+    using at::Tensor;
+
+    namespace
+    {
+        // Other dtypes and empty matrices use the CPU.
+        bool ok(std::initializer_list<std::reference_wrapper<const Tensor>> ts)
+        {
+            for (const Tensor &t : ts)
+                if (!is_webgpu(t) || t.scalar_type() != at::kFloat || t.numel() == 0)
+                    return false;
+            return true;
+        }
+
+        bool lu_ok(const Tensor &a) { return ok({a}) && a.dim() >= 2 && std::max(a.size(-1), a.size(-2)) <= kernels::max_lu_rows(); }
+
+        int64_t batches(at::IntArrayRef sizes, int64_t matrix_dims = 2)
+        {
+            return c10::multiply_integers(sizes.slice(0, sizes.size() - matrix_dims));
+        }
+
+        // [B, m, n] view (or copy) of t.
+        Tensor flat(const Tensor &t) { return t.reshape({batches(t.sizes()), t.size(-2), t.size(-1)}); }
+
+        // A fresh contiguous [B, m, n] copy of t to factor in place.
+        Tensor work(const Tensor &t)
+        {
+            Tensor f = flat(t);
+            Tensor w = at::empty(f.sizes(), f.options().memory_format(at::MemoryFormat::Contiguous));
+            w.copy_(f);
+            return w;
+        }
+
+        Tensor ints(at::IntArrayRef sizes, const Tensor &like) { return at::empty(sizes, like.options().dtype(at::kInt)); }
+
+        void put(const Tensor &out, const Tensor &flat_result) { out.copy_(flat_result.reshape(out.sizes())); }
+
+        // Column-major matrices, the layout PyTorch's meta functions predict
+        // for these ops.
+        Tensor column_major(at::IntArrayRef sizes, const Tensor &like)
+        {
+            auto t = sizes.vec();
+            std::swap(t[t.size() - 1], t[t.size() - 2]);
+            return at::empty(t, like.options().memory_format(at::MemoryFormat::Contiguous)).mT();
+        }
+
+        Tensor expand_batch(const Tensor &t, at::IntArrayRef like)
+        {
+            auto shape = like.slice(0, like.size() - 2).vec();
+            shape.push_back(t.size(-2));
+            shape.push_back(t.size(-1));
+            return t.expand(shape);
+        }
+
+        struct Lu
+        {
+            Tensor lu, pivots, info; // [B, m, n], [B, k], [B]
+        };
+        Lu factor(const Tensor &a, bool pivot = true)
+        {
+            Lu f{work(a), {}, {}};
+            f.pivots = ints({f.lu.size(0), std::min(f.lu.size(1), f.lu.size(2))}, a);
+            f.info = ints({f.lu.size(0)}, a);
+            kernels::lu_inplace(f.lu, f.pivots, f.info, pivot);
+            return f;
+        }
+
+        // x <- op(A)^-1 x with A = P L U.
+        void lu_solve_inplace(const Tensor &lu, const Tensor &pivots, const Tensor &x, bool transposed)
+        {
+            if (!transposed)
+            {
+                kernels::apply_pivots(x, pivots, false);
+                kernels::solve_triangular_inplace(lu, x, /*lower=*/true, /*unit=*/true);
+                kernels::solve_triangular_inplace(lu, x, false, false);
+                return;
+            }
+            Tensor t = lu.transpose(1, 2);
+            kernels::solve_triangular_inplace(t, x, true, false);
+            kernels::solve_triangular_inplace(t, x, false, true);
+            kernels::apply_pivots(x, pivots, true);
+        }
+
+        // Solves op(A) X = b, or X op(A) = b if !left.
+        Tensor lu_solve(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint)
+        {
+            Tensor x = work(left ? b : b.mT());
+            lu_solve_inplace(lu, pivots, x, left ? adjoint : !adjoint);
+            return left ? x : x.transpose(1, 2);
+        }
+
+        Tensor triangular(const Tensor &t, const Tensor &b, bool upper, bool left, bool unit)
+        {
+            Tensor x = work(left ? b : b.mT());
+            Tensor tf = flat(left ? t : t.mT());
+            kernels::solve_triangular_inplace(tf, x, left ? !upper : upper, unit);
+            return left ? x : x.transpose(1, 2);
+        }
+
+        Tensor diagonal_of(const Lu &f) { return f.lu.diagonal(0, 1, 2); }
+
+        // (-1)^(number of row interchanges), per matrix.
+        Tensor pivot_sign(const Lu &f)
+        {
+            Tensor id = at::arange(1, f.pivots.size(1) + 1, f.pivots.options());
+            Tensor swaps = f.pivots.ne(id).to(at::kFloat).sum(-1);
+            return 1 - at::remainder(swaps, 2) * 2;
+        }
+
+        // ------------------------------------------------------- cholesky
+        void cholesky_ex_impl(const Tensor &a, bool upper, bool check, const Tensor &l, const Tensor &info)
+        {
+            Tensor w = work(upper ? a.mT() : a), i = ints({w.size(0)}, a);
+            kernels::cholesky_inplace(w, i);
+            w = w.tril();
+            put(l, upper ? w.transpose(1, 2) : w);
+            put(info, i);
+            if (check)
+                at::_linalg_check_errors(info, "linalg.cholesky_ex", a.dim() == 2);
+        }
+        std::tuple<Tensor, Tensor> cholesky_ex_fn(const Tensor &a, bool upper, bool check)
+        {
+            if (!ok({a}))
+                return WEBGPU_FALLBACK0(linalg_cholesky_ex)(a, upper, check);
+            Functional<at::meta::structured_linalg_cholesky_ex, 2> op;
+            op.meta(a, upper, check);
+            cholesky_ex_impl(a, upper, check, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> cholesky_ex_out_fn(const Tensor &a, bool upper, bool check, Tensor &l, Tensor &info)
+        {
+            if (!ok({a}))
+                return WEBGPU_FALLBACK(linalg_cholesky_ex, L)(a, upper, check, l, info);
+            Out<at::meta::structured_linalg_cholesky_ex, 2> op(l, info);
+            op.meta(a, upper, check);
+            cholesky_ex_impl(a, upper, check, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {l, info};
+        }
+
+        // (L L^T)^-1 b, or (U^T U)^-1 b.
+        Tensor cholesky_solve_with(const Tensor &factor, const Tensor &b, bool upper)
+        {
+            Tensor l = flat(upper ? factor.mT() : factor), x = work(b);
+            kernels::solve_triangular_inplace(l, x, true, false);
+            kernels::solve_triangular_inplace(l.transpose(1, 2), x, false, false);
+            return x;
+        }
+        Tensor cholesky_solve_helper_fn(const Tensor &b, const Tensor &a, bool upper)
+        {
+            if (!ok({a, b}))
+                return WEBGPU_FALLBACK0(_cholesky_solve_helper)(b, a, upper);
+            Tensor out = column_major(b.sizes(), b);
+            put(out, cholesky_solve_with(a, b, upper));
+            return out;
+        }
+        Tensor cholesky_inverse_fn(const Tensor &a, bool upper)
+        {
+            if (!ok({a}) || a.dim() < 2 || a.size(-1) != a.size(-2))
+                return WEBGPU_FALLBACK0(cholesky_inverse)(a, upper);
+            Tensor out = column_major(a.sizes(), a);
+            put(out, cholesky_solve_with(a, at::eye(a.size(-1), a.options()).expand(a.sizes()), upper));
+            return out;
+        }
+        Tensor &cholesky_inverse_out_fn(const Tensor &a, bool upper, Tensor &out)
+        {
+            Tensor r = cholesky_inverse_fn(a, upper);
+            at::native::resize_output(out, r.sizes());
+            out.copy_(r);
+            return out;
+        }
+
+        // ----------------------------------------------- triangular solves
+        Tensor solve_triangular_fn(const Tensor &a, const Tensor &b, bool upper, bool left, bool unit)
+        {
+            if (!ok({a, b}))
+                return WEBGPU_FALLBACK0(linalg_solve_triangular)(a, b, upper, left, unit);
+            at::native::checkInputsSolver(a, b, left, "linalg.solve_triangular");
+            auto [bb, ab] = at::native::_linalg_broadcast_batch_dims(b, a, /*don't check errors*/ nullptr);
+            Tensor x = triangular(ab, bb, upper, left, unit);
+            Tensor out = column_major(bb.sizes(), b);
+            put(out, x);
+            return out;
+        }
+        Tensor &solve_triangular_out_fn(const Tensor &a, const Tensor &b, bool upper, bool left, bool unit, Tensor &out)
+        {
+            Tensor r = solve_triangular_fn(a, b, upper, left, unit);
+            at::native::resize_output(out, r.sizes());
+            out.copy_(r);
+            return out;
+        }
+
+        void triangular_solve_impl(const Tensor &b, const Tensor &a, bool upper, bool transpose, bool unit, const Tensor &x, const Tensor &m)
+        {
+            Tensor ab = expand_batch(a, x.sizes()), bb = expand_batch(b, x.sizes());
+            m.copy_(ab);
+            put(x, triangular(transpose ? ab.mT() : ab, bb, transpose ? !upper : upper, true, unit));
+        }
+        std::tuple<Tensor, Tensor> triangular_solve_fn(const Tensor &b, const Tensor &a, bool upper, bool transpose, bool unit)
+        {
+            if (!ok({a, b}))
+                return WEBGPU_FALLBACK0(triangular_solve)(b, a, upper, transpose, unit);
+            Functional<at::meta::structured_triangular_solve, 2> op;
+            op.meta(b, a, upper, transpose, unit);
+            triangular_solve_impl(b, a, upper, transpose, unit, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> triangular_solve_out_fn(const Tensor &b, const Tensor &a, bool upper, bool transpose, bool unit,
+                                                               Tensor &x, Tensor &m)
+        {
+            if (!ok({a, b}))
+                return WEBGPU_FALLBACK(triangular_solve, X)(b, a, upper, transpose, unit, x, m);
+            Out<at::meta::structured_triangular_solve, 2> op(x, m);
+            op.meta(b, a, upper, transpose, unit);
+            triangular_solve_impl(b, a, upper, transpose, unit, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {x, m};
+        }
+
+        // ------------------------------------------------------------- lu
+        void lu_factor_ex_impl(const Tensor &a, bool pivot, bool check, const Tensor &lu, const Tensor &pivots, const Tensor &info)
+        {
+            Lu f = factor(a, pivot);
+            put(lu, f.lu);
+            put(pivots, f.pivots);
+            put(info, f.info);
+            if (check)
+                at::_linalg_check_errors(info, "torch.linalg.lu_factor_ex", a.dim() == 2);
+        }
+        std::tuple<Tensor, Tensor, Tensor> lu_factor_ex_fn(const Tensor &a, bool pivot, bool check)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK0(linalg_lu_factor_ex)(a, pivot, check);
+            Functional<at::meta::structured_linalg_lu_factor_ex, 3> op;
+            op.meta(a, pivot, check);
+            lu_factor_ex_impl(a, pivot, check, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> lu_factor_ex_out_fn(const Tensor &a, bool pivot, bool check, Tensor &lu, Tensor &pivots,
+                                                                     Tensor &info)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK(linalg_lu_factor_ex, out)(a, pivot, check, lu, pivots, info);
+            Out<at::meta::structured_linalg_lu_factor_ex, 3> op(lu, pivots, info);
+            op.meta(a, pivot, check);
+            lu_factor_ex_impl(a, pivot, check, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2));
+            op.finish();
+            return {lu, pivots, info};
+        }
+
+        // Writes the requested factors; p, l, u may be empty tensors.
+        void unpack_impl(const Tensor &lu, const Tensor &pivots, bool data, bool perm, const Tensor &p, const Tensor &l, const Tensor &u)
+        {
+            const int64_t m = lu.size(1), n = lu.size(2), k = std::min(m, n);
+            if (data)
+            {
+                put(l, lu.narrow(2, 0, k).tril(-1) + at::eye(m, k, lu.options()));
+                put(u, lu.narrow(1, 0, k).triu());
+            }
+            if (perm)
+            {
+                // rows[i]: the row of A that ends up as row i of L U.
+                Tensor rows = at::arange(m, lu.options().dtype(at::kInt)).view({1, m, 1}).repeat({lu.size(0), 1, 1});
+                kernels::apply_pivots(rows, pivots, false);
+                Tensor pm = at::zeros({lu.size(0), m, m}, lu.options());
+                pm.scatter_(1, rows.transpose(1, 2).to(at::kLong), 1.0);
+                put(p, pm);
+            }
+        }
+        std::tuple<Tensor, Tensor, Tensor> lu_fn(const Tensor &a, bool pivot)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK0(linalg_lu)(a, pivot);
+            Functional<at::meta::structured_linalg_lu, 3> op;
+            op.meta(a, pivot);
+            Lu f = factor(a, pivot);
+            unpack_impl(f.lu, f.pivots, true, pivot, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> lu_out_fn(const Tensor &a, bool pivot, Tensor &p, Tensor &l, Tensor &u)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK(linalg_lu, out)(a, pivot, p, l, u);
+            Out<at::meta::structured_linalg_lu, 3> op(p, l, u);
+            op.meta(a, pivot);
+            Lu f = factor(a, pivot);
+            unpack_impl(f.lu, f.pivots, true, pivot, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2));
+            op.finish();
+            return {p, l, u};
+        }
+
+        Tensor flat_pivots(const Tensor &p) { return p.reshape({batches(p.sizes(), 1), p.size(-1)}).contiguous(); }
+
+        std::tuple<Tensor, Tensor, Tensor> lu_unpack_fn(const Tensor &lu, const Tensor &pivots, bool data, bool perm)
+        {
+            if (!ok({lu}) || !is_webgpu(pivots))
+                return WEBGPU_FALLBACK0(lu_unpack)(lu, pivots, data, perm);
+            Functional<at::meta::structured_lu_unpack, 3> op;
+            op.meta(lu, pivots, data, perm);
+            unpack_impl(flat(lu), perm ? flat_pivots(pivots) : pivots, data, perm, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> lu_unpack_out_fn(const Tensor &lu, const Tensor &pivots, bool data, bool perm, Tensor &p,
+                                                                  Tensor &l, Tensor &u)
+        {
+            if (!ok({lu}) || !is_webgpu(pivots))
+                return WEBGPU_FALLBACK(lu_unpack, out)(lu, pivots, data, perm, p, l, u);
+            Out<at::meta::structured_lu_unpack, 3> op(p, l, u);
+            op.meta(lu, pivots, data, perm);
+            unpack_impl(flat(lu), perm ? flat_pivots(pivots) : pivots, data, perm, op.maybe_get_output(0), op.maybe_get_output(1),
+                        op.maybe_get_output(2));
+            op.finish();
+            return {p, l, u};
+        }
+
+        void lu_solve_impl(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint, const Tensor &out)
+        {
+            auto pshape = out.sizes().slice(0, out.dim() - 2).vec();
+            pshape.push_back(pivots.size(-1));
+            put(out, lu_solve(flat(expand_batch(lu, out.sizes())), flat_pivots(pivots.expand(pshape)), expand_batch(b, out.sizes()), left,
+                              adjoint));
+        }
+        Tensor lu_solve_fn(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint)
+        {
+            if (!ok({lu, b}) || !is_webgpu(pivots))
+                return WEBGPU_FALLBACK0(linalg_lu_solve)(lu, pivots, b, left, adjoint);
+            Functional<at::meta::structured_linalg_lu_solve> op;
+            op.meta(lu, pivots, b, left, adjoint);
+            lu_solve_impl(lu, pivots, b, left, adjoint, op.outputs_[0]);
+            return op.outputs_[0];
+        }
+        Tensor &lu_solve_out_fn(const Tensor &lu, const Tensor &pivots, const Tensor &b, bool left, bool adjoint, Tensor &out)
+        {
+            if (!ok({lu, b}) || !is_webgpu(pivots))
+                return WEBGPU_FALLBACK(linalg_lu_solve, out)(lu, pivots, b, left, adjoint, out);
+            Out<at::meta::structured_linalg_lu_solve> op(out);
+            op.meta(lu, pivots, b, left, adjoint);
+            lu_solve_impl(lu, pivots, b, left, adjoint, op.maybe_get_output(0));
+            op.finish();
+            return out;
+        }
+
+        // ----------------------------------------------- solve, inv, det
+        void solve_ex_impl(const Tensor &a, const Tensor &b, bool left, bool check, const Tensor &x, const Tensor &lu, const Tensor &pivots,
+                           const Tensor &info)
+        {
+            Lu f = factor(a);
+            put(lu, f.lu);
+            put(pivots, f.pivots);
+            put(info, f.info);
+            if (check)
+                at::_linalg_check_errors(info, "torch.linalg.solve_ex", a.dim() == 2);
+            const bool vector = at::native::linalg_solve_is_vector_rhs(a, b);
+            Tensor bm = vector ? b.unsqueeze(-1) : b, xm = vector ? x.unsqueeze(-1) : x;
+            Tensor full = expand_batch(bm, xm.sizes());
+            Tensor luf = f.lu, pf = f.pivots;
+            if (batches(xm.sizes()) != f.lu.size(0)) // A is broadcast
+            {
+                luf = flat(expand_batch(f.lu.reshape(a.sizes()), xm.sizes()));
+                auto ps = xm.sizes().slice(0, xm.dim() - 2).vec();
+                ps.push_back(f.pivots.size(1));
+                pf = flat_pivots(f.pivots.reshape(pivots.sizes()).expand(ps));
+            }
+            put(xm, lu_solve(luf, pf, full, left, false));
+        }
+        std::tuple<Tensor, Tensor, Tensor, Tensor> solve_ex_fn(const Tensor &a, const Tensor &b, bool left, bool check)
+        {
+            if (!lu_ok(a) || !ok({b}))
+                return WEBGPU_FALLBACK0(_linalg_solve_ex)(a, b, left, check);
+            Functional<at::meta::structured__linalg_solve_ex, 4> op;
+            op.meta(a, b, left, check);
+            auto &o = op.outputs_;
+            solve_ex_impl(a, b, left, check, o[0], o[1], o[2], o[3]);
+            return {o[0], o[1], o[2], o[3]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &, Tensor &> solve_ex_out_fn(const Tensor &a, const Tensor &b, bool left, bool check, Tensor &x,
+                                                                           Tensor &lu, Tensor &pivots, Tensor &info)
+        {
+            if (!lu_ok(a) || !ok({b}))
+                return WEBGPU_FALLBACK(_linalg_solve_ex, result)(a, b, left, check, x, lu, pivots, info);
+            Out<at::meta::structured__linalg_solve_ex, 4> op(x, lu, pivots, info);
+            op.meta(a, b, left, check);
+            solve_ex_impl(a, b, left, check, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2), op.maybe_get_output(3));
+            op.finish();
+            return {x, lu, pivots, info};
+        }
+
+        void inv_ex_impl(const Tensor &a, bool check, const Tensor &inverse, const Tensor &info)
+        {
+            Lu f = factor(a);
+            put(info, f.info);
+            if (check)
+                at::_linalg_check_errors(info, "linalg.inv_ex", a.dim() == 2);
+            put(inverse, lu_solve(f.lu, f.pivots, at::eye(a.size(-1), a.options()).expand(f.lu.sizes()), true, false));
+        }
+        std::tuple<Tensor, Tensor> inv_ex_fn(const Tensor &a, bool check)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK0(linalg_inv_ex)(a, check);
+            Functional<at::meta::structured_linalg_inv_ex, 2> op;
+            op.meta(a, check);
+            inv_ex_impl(a, check, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> inv_ex_out_fn(const Tensor &a, bool check, Tensor &inverse, Tensor &info)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK(linalg_inv_ex, inverse)(a, check, inverse, info);
+            Out<at::meta::structured_linalg_inv_ex, 2> op(inverse, info);
+            op.meta(a, check);
+            inv_ex_impl(a, check, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {inverse, info};
+        }
+
+        // The LU that det and slogdet return is that of A^T when A is
+        // contiguous; their backward formulas rely on this.
+        Lu det_factor(const Tensor &a, const Tensor &lu, const Tensor &pivots)
+        {
+            Lu f = factor(a.is_contiguous() ? a.mT() : a);
+            put(lu, f.lu);
+            put(pivots, f.pivots);
+            return f;
+        }
+        void det_impl(const Tensor &a, const Tensor &result, const Tensor &lu, const Tensor &pivots)
+        {
+            Lu f = det_factor(a, lu, pivots);
+            put(result, diagonal_of(f).prod(-1) * pivot_sign(f));
+        }
+        std::tuple<Tensor, Tensor, Tensor> det_fn(const Tensor &a)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_det)(a);
+            Functional<at::meta::structured__linalg_det, 3> op;
+            op.meta(a);
+            det_impl(a, op.outputs_[0], op.outputs_[1], op.outputs_[2]);
+            return {op.outputs_[0], op.outputs_[1], op.outputs_[2]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &> det_out_fn(const Tensor &a, Tensor &result, Tensor &lu, Tensor &pivots)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK(_linalg_det, result)(a, result, lu, pivots);
+            Out<at::meta::structured__linalg_det, 3> op(result, lu, pivots);
+            op.meta(a);
+            det_impl(a, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2));
+            op.finish();
+            return {result, lu, pivots};
+        }
+        void slogdet_impl(const Tensor &a, const Tensor &sign, const Tensor &logabs, const Tensor &lu, const Tensor &pivots)
+        {
+            Lu f = det_factor(a, lu, pivots);
+            Tensor d = diagonal_of(f);
+            put(sign, d.sgn().prod(-1) * pivot_sign(f));
+            put(logabs, d.abs().log().sum(-1));
+        }
+        std::tuple<Tensor, Tensor, Tensor, Tensor> slogdet_fn(const Tensor &a)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK0(_linalg_slogdet)(a);
+            Functional<at::meta::structured__linalg_slogdet, 4> op;
+            op.meta(a);
+            auto &o = op.outputs_;
+            slogdet_impl(a, o[0], o[1], o[2], o[3]);
+            return {o[0], o[1], o[2], o[3]};
+        }
+        std::tuple<Tensor &, Tensor &, Tensor &, Tensor &> slogdet_out_fn(const Tensor &a, Tensor &sign, Tensor &logabs, Tensor &lu,
+                                                                          Tensor &pivots)
+        {
+            if (!lu_ok(a))
+                return WEBGPU_FALLBACK(_linalg_slogdet, sign)(a, sign, logabs, lu, pivots);
+            Out<at::meta::structured__linalg_slogdet, 4> op(sign, logabs, lu, pivots);
+            op.meta(a);
+            slogdet_impl(a, op.maybe_get_output(0), op.maybe_get_output(1), op.maybe_get_output(2), op.maybe_get_output(3));
+            op.finish();
+            return {sign, logabs, lu, pivots};
+        }
+    }
+
+    TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
+    {
+        m.impl("linalg_cholesky_ex", TORCH_FN(cholesky_ex_fn));
+        m.impl("linalg_cholesky_ex.L", TORCH_FN(cholesky_ex_out_fn));
+        m.impl("_cholesky_solve_helper", TORCH_FN(cholesky_solve_helper_fn));
+        m.impl("cholesky_inverse", TORCH_FN(cholesky_inverse_fn));
+        m.impl("cholesky_inverse.out", TORCH_FN(cholesky_inverse_out_fn));
+        m.impl("linalg_solve_triangular", TORCH_FN(solve_triangular_fn));
+        m.impl("linalg_solve_triangular.out", TORCH_FN(solve_triangular_out_fn));
+        m.impl("triangular_solve", TORCH_FN(triangular_solve_fn));
+        m.impl("triangular_solve.X", TORCH_FN(triangular_solve_out_fn));
+        m.impl("linalg_lu_factor_ex", TORCH_FN(lu_factor_ex_fn));
+        m.impl("linalg_lu_factor_ex.out", TORCH_FN(lu_factor_ex_out_fn));
+        m.impl("linalg_lu", TORCH_FN(lu_fn));
+        m.impl("linalg_lu.out", TORCH_FN(lu_out_fn));
+        m.impl("lu_unpack", TORCH_FN(lu_unpack_fn));
+        m.impl("lu_unpack.out", TORCH_FN(lu_unpack_out_fn));
+        m.impl("linalg_lu_solve", TORCH_FN(lu_solve_fn));
+        m.impl("linalg_lu_solve.out", TORCH_FN(lu_solve_out_fn));
+        m.impl("_linalg_solve_ex", TORCH_FN(solve_ex_fn));
+        m.impl("_linalg_solve_ex.result", TORCH_FN(solve_ex_out_fn));
+        m.impl("linalg_inv_ex", TORCH_FN(inv_ex_fn));
+        m.impl("linalg_inv_ex.inverse", TORCH_FN(inv_ex_out_fn));
+        m.impl("_linalg_det", TORCH_FN(det_fn));
+        m.impl("_linalg_det.result", TORCH_FN(det_out_fn));
+        m.impl("_linalg_slogdet", TORCH_FN(slogdet_fn));
+        m.impl("_linalg_slogdet.sign", TORCH_FN(slogdet_out_fn));
+    }
+}
