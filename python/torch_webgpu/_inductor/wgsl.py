@@ -36,11 +36,14 @@ from torch._inductor.codegen.common import (
     OpOverrides,
 )
 from torch._inductor.codegen.simd import IterationRangesEntry, SIMDKernel, SIMDScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ops_handler import StoreMode
 from torch._inductor.utils import get_bounds_index_expr, get_kernel_metadata, sympy_index_symbol
 from torch._inductor.virtualized import V, ops
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.printers import ExprPrinter
+from torch.utils._sympy.symbol import SymT, symbol_is_type
+from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 from sympy.printing.precedence import PRECEDENCE
 
 from .. import _C
@@ -138,6 +141,15 @@ def convert(x: Any, src: torch.dtype | None, dst: torch.dtype) -> str:
         return f"(({e} << 24u) >> 24u)"
     if dst == torch.int16:
         return f"(({e} << 16u) >> 16u)"
+    return e
+
+
+def _wrap(e: str, dt: torch.dtype | None) -> str:
+    """e, an i32 result of arithmetic on dt, wrapped to dt's range: narrow
+    integers are held as i32, and readers in the same kernel must see the
+    value a store would have kept."""
+    if dt in (torch.uint8, torch.int8, torch.int16):
+        return convert(e, torch.int32, dt)
     return e
 
 
@@ -398,7 +410,7 @@ def _binary(op: str, i64fn: str, a: Any, b: Any, boolop: str | None = None) -> s
         # the large ones. The barrier keeps each sum as written (a product
         # inside it can still form a fused multiply-add).
         return f"opq({x} {op} {y})"
-    return f"({x} {op} {y})"
+    return _wrap(f"({x} {op} {y})", dt)
 
 
 def _compare(op: str, i64fn: str, a: Any, b: Any) -> str:
@@ -482,6 +494,9 @@ class WGSLOverrides(OpOverrides):
         # Index math is i32; Inductor's index-dtype strength reduction may
         # record the result as int32 or int64, so make the variable's dtype
         # explicit and convert.
+        value = V.kernel.host_value(sympy.sympify(expr), dtype)
+        if value is not None:
+            return ops.to_dtype(value, dtype)
         s = V.kernel.index_to_str(V.kernel.prepare_indexing(expr))
         if dtype.is_floating_point and not getattr(expr, "is_integer", True):
             # Not an index but a number computed from sizes, e.g. 1 / x.shape[0].
@@ -571,7 +586,7 @@ class WGSLOverrides(OpOverrides):
             return f"i64_div_floor({x}, {y})"
         if t == "f32":
             return f"div_floor_f({x}, {y})"
-        return f"div_floor_i({x}, {y})"
+        return _wrap(f"div_floor_i({x}, {y})", dt)
 
     @staticmethod
     def truncdiv(a: Any, b: Any) -> str:
@@ -581,7 +596,7 @@ class WGSLOverrides(OpOverrides):
             return f"i64_div_trunc({x}, {y})"
         if t == "f32":
             return f"trunc(opq({x}) / opq2({y}))"
-        return f"({x} / {y})"
+        return _wrap(f"({x} / {y})", dt)
 
     @staticmethod
     def mod(a: Any, b: Any) -> str:
@@ -612,7 +627,7 @@ class WGSLOverrides(OpOverrides):
         t = ct(_dtype(x)) if _dtype(x) is not None else "f32"
         if t == "i64":
             return f"i64_neg({x})"
-        return f"(-{x})"
+        return _wrap(f"(-{x})", _dtype(x))
 
     @staticmethod
     def abs(x: Any) -> str:
@@ -621,7 +636,7 @@ class WGSLOverrides(OpOverrides):
             return f"i64_abs({x})"
         if t == "bool":
             return str(x)
-        return f"abs({x})"
+        return _wrap(f"abs({x})", _dtype(x))
 
     @staticmethod
     def sign(x: Any) -> str:
@@ -670,7 +685,7 @@ class WGSLOverrides(OpOverrides):
         if t == "i64":
             return f"i64_pow({x}, {y})"
         if t == "i32":
-            return f"ipow({x}, {y})"
+            return _wrap(f"ipow({x}, {y})", dt)
         raise NotImplementedError("pow on bool")
 
     @staticmethod
@@ -730,7 +745,7 @@ class WGSLOverrides(OpOverrides):
             return f"(!{a})"
         if t == "i64":
             return f"(~{a})"
-        return f"(~{a})"
+        return _wrap(f"(~{a})", _dtype(a))
 
     @staticmethod
     def _bitwise(op: str, a: Any, b: Any) -> str:
@@ -779,7 +794,7 @@ class WGSLOverrides(OpOverrides):
         if t == "i64":
             return f"i64_shl({a}, u32({sh}))"
         # Shifts by >= the bit width give 0 in PyTorch.
-        return f"select(0i, ({a} << u32({sh})), u32({sh}) < 32u)"
+        return _wrap(f"select(0i, ({a} << u32({sh})), u32({sh}) < 32u)", _dtype(a))
 
     @staticmethod
     def bitwise_right_shift(a: Any, b: Any) -> str:
@@ -1069,6 +1084,15 @@ def _arg_equal(dtype: torch.dtype, v: str, a: str) -> str:
 # kernel
 # ---------------------------------------------------------------------------
 
+# Symbols with a value in the Python wrapper (the others are loop indices).
+_HOST_SYMBOLS = (SymT.SIZE, SymT.PRECOMPUTED_SIZE, SymT.UNBACKED_INT, SymT.UNBACKED_FLOAT)
+
+
+def _element(index: sympy.Expr, code: str) -> str:
+    """code of an element index as u32. (Constant negative ones occur in
+    branches never taken; WGSL rejects u32(-1).)"""
+    return f"bitcast<u32>({code}i)" if index.is_Integer and index < 0 else f"u32({code})"
+
 
 class WGSLKernel(SIMDKernel):
     overrides = WGSLOverrides  # type: ignore[assignment]
@@ -1080,11 +1104,16 @@ class WGSLKernel(SIMDKernel):
     def __init__(self, tiling: dict[str, sympy.Expr], **kwargs: Any) -> None:
         super().__init__(tiling, **kwargs)
         if self._index_dtype != torch.int32:
-            raise NotImplementedError("WebGPU Inductor backend: kernels over >= 2**31 elements are not supported")
+            # Symbolic sizes that Inductor can't bound (e.g. Min(7, s0)) are
+            # checked at launch.
+            if self._exceeds_32bit():
+                raise NotImplementedError("WebGPU Inductor backend: kernels over >= 2**31 elements are not supported")
+            self._index_dtype = torch.int32
         self.used_buffers: OrderedSet[str] = OrderedSet()
         self.atomic_buffers: OrderedSet[str] = OrderedSet()
         self.workgroup_vars: list[str] = []
         self.helpers: OrderedSet[str] = OrderedSet()
+        self.host_params: dict[str, tuple[str, sympy.Expr]] = {}
         self.uses_error_flag = False
         self.loop_open = False
         self.red_ids = itertools.count()
@@ -1102,6 +1131,21 @@ class WGSLKernel(SIMDKernel):
             self.rblock = 1
         self.xblock = WG // self.rblock
 
+    def _exceeds_32bit(self) -> bool:
+        """Whether a size or element index is known to exceed 32 bits."""
+        f = self.features
+        nodes = f.indexing_scheduler_nodes()
+        names = OrderedSet(n for node in nodes for n in (*node.get_buffer_names(), *node.used_buffer_names()))
+        exprs = [f.numel * f.reduction_numel]
+        exprs += [b.get_layout().storage_size() for b in map(V.graph.get_buffer, names) if b.has_tensor_output()]
+        for node in nodes:
+            for dep in (*node.read_writes.reads, *node.read_writes.writes):
+                if isinstance(dep, MemoryDep) and all(sympy.sympify(n).is_Integer for n in dep.size) and \
+                        dep.index.free_symbols <= {*dep.var_names}:
+                    ranges = {v: ValueRanges(0, max(int(n) - 1, 0)) for v, n in zip(dep.var_names, dep.size)}
+                    exprs.append(bound_sympy(dep.index, ranges).upper)
+        return any(e.is_Integer and e > MAX_INDEX for e in map(sympy.sympify, exprs))
+
     # -- configuration ---------------------------------------------------------
     def should_use_persistent_reduction(self) -> bool:
         return False
@@ -1115,6 +1159,59 @@ class WGSLKernel(SIMDKernel):
     @property
     def index_dtype(self) -> str:
         return "i32"
+
+    # -- numbers computed from sizes ---------------------------------------------
+    def _host_param(self, kind: str, expr: sympy.Expr) -> str:
+        """Name of a uniform (kind "i64" or "f32") holding expr, which only
+        depends on sizes and is evaluated in Python at each launch."""
+        for name, param in self.host_params.items():
+            if param == (kind, expr):
+                return name
+        name = f"host{len(self.host_params)}"
+        self.host_params[name] = (kind, expr)
+        return name
+
+    def host_value(self, expr: sympy.Expr, dtype: torch.dtype) -> CSEVariable | None:
+        """expr as a value (not a position): exact where i32 index math could
+        overflow, e.g. x.numel() * 1000003. None if index math is fine."""
+
+        def host_only(e: sympy.Expr) -> bool:
+            return all(symbol_is_type(x, _HOST_SYMBOLS) for x in e.free_symbols)
+
+        def var(code: str, dt: torch.dtype) -> CSEVariable:
+            return self.cse.generate(self.compute, code, bounds=get_bounds_index_expr(expr), dtype=dt)
+
+        if not getattr(expr, "is_number", True) and host_only(expr):
+            if expr.is_integer:
+                return var(self._host_param("i64", expr), torch.int64)
+            return var(self._host_param("f32", expr), torch.float32)
+        if not expr.is_integer:
+            return None
+        if expr.is_Integer:
+            fits = -(2**31) <= int(expr) <= MAX_INDEX
+            return None if fits else var(literal(int(expr), torch.int64), torch.int64)
+        if dtype != torch.int64 and not dtype.is_floating_point:
+            return None  # wraps like the result
+        # Terms coefficient * position: positions fit 32 bits, the
+        # coefficients are exact.
+        numel = sympy.prod([t.numel for t in self.range_trees])
+        terms = [t.as_independent(*(x for x in t.free_symbols if not symbol_is_type(x, _HOST_SYMBOLS)), as_Add=False)
+                 for t in sympy.Add.make_args(sympy.expand(expr))]
+        if numel.is_Integer and all(c.is_Integer for c, _ in terms) and \
+                sum(abs(int(c)) for c, _ in terms) * int(numel) <= MAX_INDEX:
+            return None
+        if all(c == 1 for c, _ in terms) and len(terms) == 1:
+            return None
+        if not all(c.is_integer and p.is_integer and (p == 1 or not p.has(sympy.Pow)) for c, p in terms):
+            return None
+        out = None
+        for c, p in terms:
+            e = literal(int(c), torch.int64) if c.is_Integer else self._host_param("i64", c)
+            if p != 1:
+                pos = f"i64_from_i32(i32({self.index_to_str(self.prepare_indexing(p))}))"
+                e = pos if c == 1 else f"i64_mul({e}, {pos})"
+            out = e if out is None else f"i64_add({out}, {e})"
+        return var(out, torch.int64)
 
     # -- indexing --------------------------------------------------------------
     def _rtree(self):
@@ -1186,7 +1283,7 @@ class WGSLKernel(SIMDKernel):
         self.used_buffers.add(var)
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
-        line = f"ld_{var}(u32({self.index_to_str(index)}))"
+        line = f"ld_{var}({_element(index, self.index_to_str(index))})"
         return self.cse.generate(self.loads, line, dtype=dtype)
 
     def store(self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None) -> None:
@@ -1195,14 +1292,12 @@ class WGSLKernel(SIMDKernel):
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
         v = convert(value, _dtype(value), dtype) if _dtype(value) is not None else str(value)
-        idx = self.index_to_str(index)
+        idx = _element(index, self.index_to_str(index))
         if mode is None:
-            line = f"st_{var}(u32({idx}), {v});"
+            line = f"st_{var}({idx}, {v});"
         elif mode == "atomic_add":
-            if dtype not in (torch.float32, torch.int32, torch.float16, torch.bfloat16, torch.int64, torch.bool):
-                raise NotImplementedError(f"WebGPU Inductor backend: atomic_add on {dtype}")
             self.atomic_buffers.add(var)
-            line = f"atomic_add_{var}(u32({idx}), {v});"
+            line = f"atomic_add_{var}({idx}, {v});"
         else:
             raise NotImplementedError(f"WebGPU Inductor backend: store mode {mode}")
         guard = self._store_guard(in_loop=self.inside_reduction)
@@ -1358,7 +1453,8 @@ class WGSLKernel(SIMDKernel):
         for tree in self.range_trees:
             if not isinstance(tree.numel, (int, sympy.Integer)):
                 numel_params.append((f"{tree.prefix}numel", tree.numel))
-        nparams = len(sizevars) + len(numel_params)
+        host_params = [f"{n}_{w}" for n, (kind, _) in self.host_params.items() for w in ("lo", "hi")[:1 + (kind == "i64")]]
+        nparams = len(sizevars) + len(numel_params) + len(host_params)
 
         code = IndentedBuffer()
         code.splice(_C._wgsl_prelude())
@@ -1395,6 +1491,10 @@ class WGSLKernel(SIMDKernel):
             for j, (pname, _) in enumerate(numel_params):
                 jj = len(sizevars) + j
                 code.writeline(f"let {pname}: i32 = bitcast<i32>(P.v[{jj // 4}][{jj % 4}]);")
+            for j, pname in enumerate(host_params, len(sizevars) + len(numel_params)):
+                code.writeline(f"let {pname}: u32 = P.v[{j // 4}][{j % 4}];")
+            for pname, (kind, _) in self.host_params.items():
+                code.writeline(f"let {pname} = " + (f"i64({pname}_lo, {pname}_hi);" if kind == "i64" else f"bitcast<f32>({pname}_lo);"))
             for tree in self.range_trees:
                 if isinstance(tree.numel, (int, sympy.Integer)):
                     code.writeline(f"let {tree.prefix}numel: i32 = {int(tree.numel)};")
@@ -1423,6 +1523,12 @@ class WGSLKernel(SIMDKernel):
         for tree in self.range_trees:
             if not isinstance(tree.numel, (int, sympy.Integer)):
                 params.append(wrapper.generate_numel_expr(name, tree).inner)
+        for kind, expr in self.host_params.values():
+            expr = V.graph.sizevars.simplify(expr)
+            for v in sorted(expr.free_symbols, key=str):
+                wrapper.ensure_size_computed(v)
+            wrapper.add_import_once(f"from torch_webgpu._inductor.runtime import {kind}_param")
+            params.append(f"*{kind}_param({wrapper.codegen_python_sizevar(expr)})")
         xnumel = (
             str(int(xtree.numel))
             if isinstance(xtree.numel, (int, sympy.Integer))

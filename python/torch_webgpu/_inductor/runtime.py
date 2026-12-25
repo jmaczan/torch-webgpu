@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import struct
+from typing import Any
+
 import torch
 
 from .. import _C
@@ -35,6 +38,28 @@ _HALF_CODEC = {
     torch.float16: ("unpack2x16float({}).x", "f32_to_f16_bits({})"),
     torch.bfloat16: ("bitcast<f32>(({}) << 16u)", "f32_to_bf16_bits({})"),
 }
+
+
+def _narrow_atomic_add_fn(name: str, var: str, dtype: torch.dtype, off: str) -> str:
+    """atomic_add_<name> for an 8- or 16-bit integer: a compare-and-swap loop
+    on the 32-bit word holding the element."""
+    per = 4 // dtype.itemsize
+    bits, shift = 32 // per, per.bit_length() - 1
+    mask = f"{(1 << bits) - 1}u"
+    return (
+        f"fn atomic_add_{name}(i: u32, v: i32) {{\n"
+        f"    let e = {off} + i;\n"
+        f"    let p = &{var}[e >> {shift}u];\n"
+        f"    let sh = (e & {per - 1}u) * {bits}u;\n"
+        f"    var old = atomicLoad(p);\n"
+        f"    loop {{\n"
+        f"        let x = ((old >> sh) + bitcast<u32>(v)) & {mask};\n"
+        f"        let r = atomicCompareExchangeWeak(p, old, (old & ~({mask} << sh)) | (x << sh));\n"
+        f"        if (r.exchanged) {{ break; }}\n"
+        f"        old = r.old_value;\n"
+        f"    }}\n"
+        f"}}\n"
+    )
 
 
 def _half_atomic_add_fn(name: str, var: str, dtype: torch.dtype, off: str) -> str:
@@ -141,9 +166,25 @@ def buffer_declarations(buffers, mapping, error_flag: bool, nparams: int) -> str
                 s.append(f"fn st_{name}(i: u32, v: {ty}) {{ raw_st_{name}({off} + i, v); }}")
                 if add and dtype == torch.bool:
                     s.append(_bool_atomic_fns(name, var, off))
+                elif add and not dtype.is_floating_point:
+                    s.append(_narrow_atomic_add_fn(name, var, dtype, off))
                 elif add:
                     s.append(_half_atomic_add_fn(name, var, dtype, off))
     return "\n".join(s) + "\n"
+
+
+def i64_param(v: Any) -> tuple[int, int]:
+    """Uniform words of an int64 computed from sizes."""
+    v = int(v)
+    return v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF
+
+
+def f32_param(v: Any) -> tuple[int]:
+    """Uniform word of a float computed from sizes."""
+    try:
+        return struct.unpack("I", struct.pack("f", v))
+    except OverflowError:
+        return (0x7F800000 if v > 0 else 0xFF800000,)
 
 
 class WGSLKernelRunner:

@@ -215,6 +215,7 @@ PYBIND11_MODULE(_C, m)
         {
             if (xnumel <= 0)
                 return 0;
+            TORCH_CHECK(xnumel <= INT32_MAX, "_wgsl_run: kernels over 2^31 or more elements are not supported");
             auto *pl = compiled_pipelines();
             TORCH_CHECK(pl && id >= 0 && id < static_cast<int64_t>(pl->size()), "_wgsl_run: unknown kernel id ", id);
             const size_t n = tensors.size();

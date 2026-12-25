@@ -104,3 +104,16 @@ def test_printing_matches_cpu_without_fallbacks():
     for t in [x, x.half(), torch.arange(5), torch.tensor([True, False]), torch.randn(500, 500), torch.tensor(3.5)]:
         assert re.sub(r",\s*device='webgpu:0'", "", repr(t.to(D))) == repr(t)
     assert set(torch_webgpu._C._fallback_ops()) == before
+
+
+@pytest.mark.parametrize("op", ["fmod", "remainder", "floor_divide"])
+def test_remainder_exact(op):
+    """GPU division is not correctly rounded: next to multiples of the divisor
+    the quotient can come out one too large or too small."""
+    b = torch.rand(100, 1) * 5 + 0.05
+    q = torch.arange(1.0, 200.0)
+    a = torch.cat([b * q, torch.nextafter(b * q, torch.tensor(-1.0)), -b * q], 1)
+    fn = getattr(torch, op)
+    same(fn(a.to(D), b.to(D)), fn(a, b))
+    a, b = torch.tensor([1.5, -1.5, 1.5, INF, NAN, 2.0]), torch.tensor([INF, INF, NAN, 2.0, 1.0, 0.0])
+    same(fn(a.to(D), b.to(D)), fn(a, b))

@@ -425,3 +425,73 @@ def test_device_assert_raises():
         f(torch.tensor([0, 5], device=D))
         torch.webgpu.synchronize()
     assert torch.equal((torch.ones(2, device=D) * 3).cpu(), torch.full((2,), 3.0))
+
+
+NARROW_INT_CASES = {
+    "add": lambda a: (a + 100).long(),
+    "mul": lambda a: (a * 50) // 3,
+    "neg": lambda a: (-a).long(),
+    "not": lambda a: (~a).long(),
+    "sub": lambda a: (a - 120) > 0,
+    "shift": lambda a: (a << 5).long(),
+    "square": lambda a: (a * a).float(),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+@pytest.mark.parametrize("name", list(NARROW_INT_CASES))
+def test_narrow_ints_wrap_inside_kernel(name, dtype):
+    """Narrow integers live in i32 registers: results read by the same kernel
+    must have wrapped like stored ones."""
+    a = torch.tensor([0, 1, 5, 40, 100, 127, -1, -128, 300, -32768, 32767]).to(dtype)
+    compare(NARROW_INT_CASES[name], a, tol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+def test_atomic_accumulate_narrow_ints(dtype):
+    idx = torch.randint(0, 5, (900,))
+    vals = torch.randint(0, 100, (900,)).to(dtype)
+    compare(lambda z, i, v: z.index_put((i,), v, accumulate=True), torch.ones(7, dtype=dtype), idx, vals, tol=0)
+
+
+SIZE_VALUE_CASES = {
+    "times_numel": lambda a, n: a + a.numel() * 1000000007,
+    "square": lambda a, n: a + (n % 100003) * (n % 100003),
+    "scale": lambda a, n: a * n,
+    "compare": lambda a, n: a < n,
+    "floordiv": lambda a, n: a + n // -3,
+    "full": lambda a, n: torch.full_like(a, n),
+    "arange": lambda a, n: torch.arange(n, n + 5, device=a.device),
+    "arange_step": lambda a, n: torch.arange(5, device=a.device) * n,
+    "to_float": lambda a, n: a.float() * (n * 1000003),
+    "root": lambda a, n: a * (a.shape[0] ** -0.5 + n),
+}
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("name", list(SIZE_VALUE_CASES))
+def test_values_from_sizes_exact(name, dynamic):
+    """Python numbers (arguments, sizes) that become tensor values don't go
+    through 32-bit index arithmetic."""
+    fn = SIZE_VALUE_CASES[name]
+    cf = torch.compile(fn, dynamic=dynamic)
+    for rows, n in ((5, 3), (6, 70000), (7, 5_000_000_000), (8, -7)):
+        a = torch.arange(rows * 4).reshape(rows, 4)
+        out, ref = cf(a.to(D), n).cpu(), fn(a, n)
+        assert out.dtype == ref.dtype
+        torch.testing.assert_close(out, ref, atol=0, rtol=1e-6 if ref.is_floating_point() else 0)
+
+
+def test_loosely_bounded_symbolic_sizes():
+    """Sizes like Min(7, s0) have no usable upper bound at compile time."""
+    f = lambda a, i: a.index_select(0, (i.abs() % a.shape[0]).flatten()[:7])  # noqa: E731
+    cf = torch.compile(f, dynamic=True)
+    for n in (16, 5, 33):
+        a, i = torch.randn(n, n), torch.randint(-9, 9, (n, 2))
+        assert torch.equal(cf(a.to(D), i.to(D)).cpu(), f(a, i))
+
+
+def test_cat_of_narrowed_cat():
+    """A concatenation branch never taken indexes with a negative constant."""
+    compare(lambda x: (x.to(torch.bfloat16), torch.cat([torch.cat([x * 2, x + 1], -1).narrow(-1, 0, 1), x], -1)),
+            torch.randn(64), tol=1e-2)
