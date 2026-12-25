@@ -50,23 +50,23 @@ Phases: (1) completeness and correctness, (2) per-op performance,
 - Sampling: vocabulary-size softmax, cumsum and top-k no longer run as one
   workgroup per row (softmax 265 -> 40 us, cumsum 345 -> 22 us, top-50
   268 -> 144 us over 152k); sampled generate is now bound by Hugging Face's
-  eager logits processors (host time), the top-p full sort (~270 us,
-  bitonic) is the largest GPU item left there.
+  eager logits processors (host time). Sorts run several bitonic strides per
+  dispatch (152k elements: 0.63 -> 0.32 ms).
+- Batched eigh and SVD of small matrices (Jacobi in shared memory; up to 32,
+  64 in larger batches), lstsq, pinv, matrix_rank, quantile, complex64
+  factorizations and solves, quantization-aware training, sparse softmax and
+  reductions.
 
 ## Next steps
 
 1. **CI**: add macOS (Metal) and Windows (D3D12) jobs, and the nightly slow
    tier.
-2. **Prefill attention**: the flash kernel runs at ~6 TFLOPS (d=64, causal
-   2048) after K / V register prefetch; time splits about evenly between
-   the QK dot products, the PV products and per-tile overhead (row
-   statistics scanned by every lane, barriers, tile loads), so a real gain
-   needs a rewrite: register-tiled micro-tiles over more query rows,
-   cross-lane (subgroup, with a shared-memory fallback) row max / sum, and
-   larger key tiles. Attention is ~40% of a 2048-token prefill
-   (Qwen2.5-0.5B bf16: 89 ms; GEMMs ~26 TFLOPS without tensor cores).
-   A faster sort (more elements per thread, or radix) would also help
-   sampling: bigger shared-memory blocks alone did not.
+2. **Attention**: the flash kernel's threads own register micro-tiles of
+   up to 4 rows x 4 keys, in tiles of 16-64 query rows, and the backward is
+   five matrix products in chunks of query rows (14 heads, causal 2048,
+   d = 64: forward 3.7 -> 1.4 ms, with backward 17.1 -> 5.8 ms on a shared
+   GPU). Split-K products of short prompts sum their parts in one dispatch.
+   Re-profile a prefill to find what bounds it now.
 3. **Tensor cores**: Dawn's experimental subgroup-matrix feature for f16 /
    bf16 GEMM and attention (needs `allow_unsafe_apis`; shader-f16 on NVIDIA
    needs the `vulkan_enable_f16_on_nvidia` toggle).
@@ -79,12 +79,11 @@ Phases: (1) completeness and correctness, (2) per-op performance,
    (bf16 Qwen2.5-0.5B: ~1.7 ms pipelined per step vs ~0.6 ms to stream the
    weights). Submits go out early when the GPU is idle
    (`TORCH_WEBGPU_MIN_BATCH`), which cut synced-step latency ~10%.
-5. **Eager completeness gaps** (currently CPU fallback): eigh, SVD (one-
-   sided Jacobi with a dispatch per round was tried: 3-10x slower than via
-   the CPU for single matrices), eig, lstsq, LDL; complex linalg, cumsum / cumprod and
-   scatter; the Dirichlet / Beta sampling gradient (its formula needs
-   float64), learnable and moving-average fake quantization; of the sparse operators,
-   softmax, `sum` over CSR dimensions and the gradient of `sum`. `python scripts/op_coverage.py --missing` lists all.
+5. **Eager completeness gaps** (currently CPU fallback): eigh and SVD of large
+   matrices (one-sided Jacobi with a dispatch per round was tried: 3-10x
+   slower than via the CPU for single matrices), eig, LDL; the Dirichlet /
+   Beta sampling gradient (its formula needs float64); the custom operators
+   of torchvision (nms, roi_align, ...). `python scripts/op_coverage.py --missing` lists all.
    LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the
    CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel
    shader is ~2/3 of it: one workgroup, so a wider split needs
