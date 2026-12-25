@@ -1,5 +1,6 @@
 #pragma once
-// Batched dense factorizations and triangular solves (float32).
+// Batched dense factorizations and triangular solves for float32; Cholesky,
+// LU and the solves also for complex64.
 //
 // Recursive blocked algorithms: a shader factors (or inverts) one diagonal
 // block or panel of kFactorBlock columns per matrix, everything else is GEMM.
@@ -17,7 +18,7 @@ namespace torch_webgpu::kernels
 
     // LU with (optional) partial pivoting. pivots: int32 [B, min(m, n)],
     // 1-based row interchanges; info: int32 [B]. m must not exceed max_lu_rows().
-    int64_t max_lu_rows();
+    int64_t max_lu_rows(bool complex);
     void lu_inplace(const at::Tensor &a, const at::Tensor &pivots, const at::Tensor &info, bool pivot);
 
     // Applies LU row interchanges to the rows of x (any 4-byte dtype).

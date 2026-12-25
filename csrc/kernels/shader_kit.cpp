@@ -38,8 +38,17 @@ namespace torch_webgpu::kernels
             {
                 const std::string n = ops[k].name, v = "b" + std::to_string(set.binding(regs[k])), ty = ops[k].type;
                 s << "fn " << n << "_at(b: u32, i: u32, j: u32) -> u32 { return P." << n << "_o + b * P." << n << "_b + i * P." << n
-                  << "_i + j * P." << n << "_j; }\n"
-                  << "fn " << n << "_ld(b: u32, i: u32, j: u32) -> " << ty << " { return bitcast<" << ty << ">(" << v << "[" << n
+                  << "_i + j * P." << n << "_j; }\n";
+                if (ty == "c64")
+                {
+                    s << "fn " << n << "_ld(b: u32, i: u32, j: u32) -> vec2<f32> { let k = 2u * " << n << "_at(b, i, j); return vec2<f32>(bitcast<f32>(" << v
+                      << "[k]), bitcast<f32>(" << v << "[k + 1u])); }\n";
+                    if (ops[k].written)
+                        s << "fn " << n << "_st(b: u32, i: u32, j: u32, x: vec2<f32>) { let k = 2u * " << n << "_at(b, i, j); " << v
+                          << "[k] = bitcast<u32>(x.x); " << v << "[k + 1u] = bitcast<u32>(x.y); }\n";
+                    continue;
+                }
+                s << "fn " << n << "_ld(b: u32, i: u32, j: u32) -> " << ty << " { return bitcast<" << ty << ">(" << v << "[" << n
                   << "_at(b, i, j)]); }\n";
                 if (ops[k].written)
                     s << "fn " << n << "_st(b: u32, i: u32, j: u32, x: " << ty << ") { " << v << "[" << n
