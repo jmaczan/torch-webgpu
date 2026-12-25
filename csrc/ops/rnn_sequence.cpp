@@ -59,31 +59,29 @@ namespace torch_webgpu::ops
         Tensor value(const OptTensor &t) { return t.has_value() ? *t : Tensor(); }
         std::string str(int64_t v) { return std::to_string(v); }
 
-        // TORCH_WEBGPU_RNN=composite|steps|sequence overrides the choice (tests, benchmarks).
+        // TORCH_WEBGPU_RNN=composite|steps overrides the choice (tests, benchmarks).
         enum class Path
         {
             Auto,
             Composite,
-            Steps,
-            Sequence
+            Steps
         };
         Path forced_path()
         {
             const char *e = std::getenv("TORCH_WEBGPU_RNN");
             if (!e)
                 return Path::Auto;
-            return !std::strcmp(e, "composite") ? Path::Composite : !std::strcmp(e, "steps") ? Path::Steps : !std::strcmp(e, "sequence") ? Path::Sequence : Path::Auto;
+            return !std::strcmp(e, "composite") ? Path::Composite : !std::strcmp(e, "steps") ? Path::Steps : Path::Auto;
         }
-        constexpr int64_t kMaxSequenceHidden = 512; // workgroup memory
+        // Up to here one 256-wide workgroup has two lanes per unit and walks
+        // the sequence 2-5x faster than one dispatch per step; beyond, it is
+        // ~10x slower (RTX 5090, batches of 1 to 512).
+        constexpr int64_t kMaxSequenceHidden = 128;
         bool use_sequence(int64_t H)
         {
-            const Path p = forced_path();
-            if (H > kMaxSequenceHidden || p == Path::Steps)
-                return false;
-            return p == Path::Sequence || H <= 128;
+            return H <= kMaxSequenceHidden && forced_path() != Path::Steps;
         }
 
-        int64_t knob(const char *n, int64_t d) { const char *e = std::getenv(n); return e ? std::atoll(e) : d; }
         // Where the rows of each time step are.
         struct Steps
         {
@@ -251,11 +249,11 @@ c = gh * w.y;
         void run_sequence(const Cell &cell, Steps &st, bool backward, bool down, bool extra, std::vector<kernels::Operand> ops, const std::string &flags,
                           const std::string &body)
         {
-            const int64_t H = cell.H, S = knob("KS", 128);
-            int64_t lanes = 1;
-            while (H * lanes * 2 <= S && lanes * 2 <= knob("KL", 32) && lanes * 2 <= H)
+            const int64_t H = cell.H, S = 256;
+            int64_t lanes = 2;
+            while (H * lanes * 2 <= S && lanes * 2 <= H)
                 lanes *= 2;
-            const int64_t per = lanes > 1 ? 1 : (H + S - 1) / S, KL = (H + lanes - 1) / lanes;
+            const int64_t KL = (H + lanes - 1) / lanes;
             if (st.packed && !st.table.defined())
                 st.upload(ops[0].t.device());
             if (st.packed)
@@ -266,8 +264,7 @@ c = gh * w.y;
             auto source = [&]
             {
                 std::string s = cell.head() + "const LANES = " + str(lanes) + "u;\nconst UNITS = " + str(S / lanes) + "u;\nconst KL = " + str(KL) + "u;\n" +
-                                "var<workgroup> vw: array<" + VT + ", " + str(H) + ">;\n" +
-                                (lanes > 1 ? "var<workgroup> part: array<" + AT + ", " + str(S) + ">;\n" : "") +
+                                "var<workgroup> vw: array<" + VT + ", " + str(H) + ">;\nvar<workgroup> part: array<" + AT + ", " + str(S) + ">;\n" +
                                 "@compute @workgroup_size(" + str(S) + R"()
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let b = wid.x + wid.y * P.row;
@@ -275,11 +272,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let N = P.x1;
     let T = P.x4;
     let lane = lid / UNITS;
-    let j0 = lid % UNITS;
-)" + (carry ? "    var cs: array<f32, " + str(per) + ">;\n" : "") +
-                                "    for (var q = 0u; q < " + str(per) + "u; q++) {\n        let j = j0 + q * " + str(S) + "u;\n" +
-                                (carry ? "        cs[q] = 0.0;\n" : "") + "        if (j < H && lane == 0u) {\n" +
-                                (carry ? "            cs[q] = c_ld(b, j, 0u);\n" : "") + "            vw[j] = v_ld(b, j, 0u);\n        }\n    }\n" +
+    let j = lid % UNITS;
+    let owner = lane == 0u && j < H;
+    if (owner) { vw[j] = v_ld(b, j, 0u); }
+)" + (carry ? "    var c = 0.0;\n    if (owner) { c = c_ld(b, j, 0u); }\n" : "") +
                                 "    for (var i = 0u; i < P.x3; i++) {\n        let t = " + (down ? "P.x2 - i" : "P.x2 + i") + ";\n" +
                                 (st.packed ? std::string("        if (b >= of_ld(t, 1u, 0u)) { ") + (down ? "continue" : "break") + "; }\n        let row = of_ld(t, 0u, 0u) + b;\n"
                                            : std::string("        let row = t * P.x0 + b;\n"));
@@ -287,20 +283,23 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 if (extra)
                     s += down ? std::string("        let start = t + 1u == T") + (st.packed ? " || b >= of_ld(min(t + 1u, T - 1u), 1u, 0u)" : "") + ";\n"
                               : std::string("        let start = t == 0u;\n");
-                s += "        workgroupBarrier();\n        var as_: array<" + AT + ", " + str(per) + ">;\n        for (var q = 0u; q < " + str(per) +
-                     "u; q++) {\n            let j = j0 + q * " + str(S) + "u;\n            var acc = " + AT + "(0.0);\n            if (j < H) {\n" +
-                     "                for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {\n" +
-                     "                    acc += " + (backward ? cell.dot("w_ld(k, j, 0u)", "vw[k]") : "w_ld(k, j, 0u) * vw[k]") +
-                     ";\n                }\n            }\n            as_[q] = acc;\n        }\n" +
-                     (lanes > 1 ? "        part[lid] = as_[0];\n" : "") + "        workgroupBarrier();\n" +
-                     "        if (lane == 0u) {\n            for (var q = 0u; q < " + str(per) + "u; q++) {\n                let j = j0 + q * " + str(S) +
-                     "u;\n                if (j >= H) { continue; }\n                var a = as_[q];\n" +
-                     (lanes > 1 ? "                for (var l = 1u; l < LANES; l++) { a += part[lid + l * UNITS]; }\n" : "") +
-                     (carry ? "                var c = cs[q];\n" : "") + (backward ? "" : "                let hp = vw[j];\n") + body +
-                     (carry ? "                cs[q] = c;\n" : "") + "                vw[j] = " + (backward ? "e" : "h") + ";\n            }\n        }\n    }\n" +
-                     "    workgroupBarrier();\n    if (lane == 0u) {\n        for (var q = 0u; q < " + str(per) + "u; q++) {\n            let j = j0 + q * " +
-                     str(S) + "u;\n            if (j < H) {\n                v_st(b, j, 0u, vw[j]);\n" + (carry ? "                c_st(b, j, 0u, cs[q]);\n" : "") +
-                     "            }\n        }\n    }\n}\n";
+                s += "        workgroupBarrier();\n        var acc = " + AT + R"((0.0);
+        if (j < H) {
+            for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {
+                acc += )" + (backward ? cell.dot("w_ld(k, j, 0u)", "vw[k]") : "w_ld(k, j, 0u) * vw[k]") + R"(;
+            }
+        }
+        part[lid] = acc;
+        workgroupBarrier();
+        if (owner) {
+            var a = acc;
+            for (var l = 1u; l < LANES; l++) { a += part[lid + l * UNITS]; }
+)" + (backward ? "" : "            let hp = vw[j];\n") + body + "            vw[j] = " + (backward ? "e" : "h") + R"(;
+        }
+    }
+    if (owner) {
+        v_st(b, j, 0u, vw[j]);
+)" + (carry ? "        c_st(b, j, 0u, c);\n" : "") + "    }\n}\n";
                 return s;
             };
             // Bounded work per dispatch (a long one would block the display).
@@ -318,9 +317,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         void run_steps(const Cell &cell, const Steps &st, bool backward, bool down, int64_t R, const std::vector<kernels::Operand> &ops,
                        const std::string &flags, const std::string &body)
         {
-            const int64_t H = cell.H, S = knob("KS", 128), groups = (st.B + R - 1) / R;
+            const int64_t H = cell.H, S = 128, groups = (st.B + R - 1) / R;
             int64_t lanes = 1;
-            while (H * groups * lanes * 2 <= knob("KI", 32768) && lanes * 2 <= knob("KL", 32) && H / (lanes * 2) >= 8)
+            while (H * groups * lanes * 2 <= 32768 && lanes * 2 <= 32 && H / (lanes * 2) >= 8)
                 lanes *= 2;
             const int64_t units = S / lanes, unit_groups = (H + units - 1) / units, KL = (H + lanes - 1) / lanes;
             const bool carry = backward ? cell.has_carry() : cell.has_state();
