@@ -438,9 +438,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (batches have the same number of entries each)
             const int64_t rows = crow.size(-1) - 1, nnz = col.size(-1), batch = c10::multiply_integers(crow.sizes().slice(0, crow.dim() - 1));
             const Tensor starts = crow.reshape({batch, rows + 1}).to(at::kLong);
-            const Tensor counts = starts.narrow(1, 1, rows).sub(starts.narrow(1, 0, rows)).reshape({-1});
-            const Tensor flat = at::repeat_interleave(counts);
-            const Tensor r = flat.remainder(std::max<int64_t>(rows, 1)), c = col.reshape({-1}).to(at::kLong);
+            // The row of an entry: how many rows end at or before it.
+            const Tensor entry = at::arange(nnz, starts.options()).expand({batch, nnz}).contiguous();
+            const Tensor r = at::searchsorted(starts.narrow(1, 1, rows).contiguous(), entry, false, /*right=*/true).reshape({-1});
+            const Tensor c = col.reshape({-1}).to(at::kLong);
             std::vector<Tensor> parts;
             if (crow.dim() > 1)
             {
@@ -542,6 +543,207 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             return out;
         }
 
+        // ------------------------------------------------------- softmax
+        // Entries with equal coordinates in all sparse dimensions but `dim`.
+        struct Groups
+        {
+            Tensor ids; // group of each entry
+            int64_t count;
+        };
+        Groups groups_along(const Tensor &t, int64_t dim)
+        {
+            std::vector<int64_t> size;
+            std::vector<Tensor> rows;
+            for (int64_t d = 0; d < t.sparse_dim(); ++d)
+                if (d != dim)
+                {
+                    size.push_back(t.size(d));
+                    rows.push_back(t._indices().select(0, d));
+                }
+            Groups g{rows.empty() ? at::zeros({t._nnz()}, t._indices().options()) : flat_indices(at::stack(rows), size), c10::multiply_integers(size)};
+            if (g.count > std::max<int64_t>(int64_t(1) << 20, 8 * t._nnz())) // number only those that occur
+            {
+                auto [keys, inverse, counts] = at::_unique2(g.ids, true, true, false);
+                g = {inverse, keys.size(0)};
+            }
+            return g;
+        }
+        Tensor per_group(const Tensor &values, const Groups &g, bool maximum)
+        {
+            auto shape = values.sizes().vec();
+            shape[0] = g.count;
+            if (!maximum)
+                return at::zeros(shape, values.options()).index_add_(0, g.ids, values).index_select(0, g.ids);
+            return at::full(shape, -std::numeric_limits<double>::infinity(), values.options())
+                .scatter_reduce_(0, per_value(g.ids, values).expand_as(values), values, "amax")
+                .index_select(0, g.ids);
+        }
+        // Over the specified entries.
+        Tensor softmax_impl(const Tensor &self, int64_t dim, bool half_to_float, bool log)
+        {
+            TORCH_CHECK(!half_to_float, "softmax with half to float conversion is not supported on webgpu for sparse tensors");
+            const Tensor t = self.coalesce(), v = t._values();
+            dim = at::maybe_wrap_dim(dim, t.dim());
+            if (v.numel() == 0)
+                return t.clone();
+            if (dim >= t.sparse_dim())
+            {
+                const int64_t d = dim - t.sparse_dim() + 1;
+                return coo(t._indices().clone(), log ? at::log_softmax(v, d) : at::softmax(v, d), t.sizes(), true);
+            }
+            const Groups g = groups_along(t, dim);
+            const Tensor x = v - per_group(v, g, true), e = x.exp(), total = per_group(e, g, false);
+            return coo(t._indices().clone(), log ? x - total.log() : e / total, t.sizes(), true);
+        }
+        Tensor softmax_fn(const Tensor &self, int64_t dim, bool half_to_float) { return softmax_impl(self, dim, half_to_float, false); }
+        Tensor log_softmax_fn(const Tensor &self, int64_t dim, bool half_to_float) { return softmax_impl(self, dim, half_to_float, true); }
+
+        Tensor softmax_backward_impl(const Tensor &grad, const Tensor &output, int64_t dim, bool log)
+        {
+            const Tensor out = output.coalesce(), y = out._values();
+            dim = at::maybe_wrap_dim(dim, out.dim());
+            if (y.numel() == 0)
+                return out.clone();
+            const Tensor v = sparse_mask_fn(grad, out)._values(), p = log ? y.exp() : y, weighted = log ? v : v * y;
+            const Tensor sum = dim >= out.sparse_dim() ? weighted.sum(dim - out.sparse_dim() + 1, true) : per_group(weighted, groups_along(out, dim), false);
+            return coo(out._indices().clone(), log ? v - p * sum : p * (v - sum), out.sizes(), true);
+        }
+        Tensor softmax_backward_fn(const Tensor &grad, const Tensor &output, int64_t dim, const Tensor &)
+        {
+            return softmax_backward_impl(grad, output, dim, false);
+        }
+        Tensor log_softmax_backward_fn(const Tensor &grad, const Tensor &output, int64_t dim, const Tensor &)
+        {
+            return softmax_backward_impl(grad, output, dim, true);
+        }
+
+        // ----------------------------------------------------------- sum
+        // Each position of `self` gets the gradient of the sum it went into.
+        // (Once: the entries of a gradient at equal positions add up.)
+        Tensor sum_backward_fn(const Tensor &grad_, const Tensor &self_, at::IntArrayRef dims)
+        {
+            TORCH_CHECK(self_.is_sparse(), "_sparse_sum_backward: expected self to be sparse, but it is ", self_.layout());
+            const Tensor self = self_.coalesce();
+            if (self._nnz() == 0 || grad_.numel() == 0)
+                return at::zeros_like(self);
+            const int64_t sd = self.sparse_dim();
+            std::vector<bool> summed(self.dim(), dims.empty());
+            for (int64_t d : dims)
+                summed[at::maybe_wrap_dim(d, self.dim())] = true;
+            const Tensor vals = self._values();
+            // Restores the summed dense dimensions (dimension 0: the entries).
+            auto spread = [&](Tensor g)
+            {
+                for (int64_t d = sd; d < self.dim(); ++d)
+                    if (summed[d])
+                        g = g.unsqueeze(d - sd + 1);
+                return g.expand_as(vals);
+            };
+            std::vector<int64_t> size;
+            std::vector<Tensor> rows;
+            for (int64_t d = 0; d < sd; ++d)
+                if (!summed[d])
+                {
+                    size.push_back(self.size(d));
+                    rows.push_back(self._indices().select(0, d));
+                }
+            Tensor out;
+            if (rows.empty())
+                out = spread((grad_.is_sparse() ? grad_.to_dense() : grad_).unsqueeze(0)).clone(at::MemoryFormat::Contiguous);
+            else
+            {
+                const Tensor grad = grad_.is_sparse() ? grad_.coalesce() : grad_.to_sparse(static_cast<int64_t>(size.size()));
+                if (grad._nnz() == 0)
+                    out = at::zeros_like(vals);
+                else
+                {
+                    const Tensor have = flat_indices(grad._indices(), size), want = flat_indices(at::stack(rows), size);
+                    const Tensor at = at::searchsorted(have, want).clamp_max_(have.size(0) - 1);
+                    const Tensor g = spread(grad._values().index_select(0, at));
+                    out = g.masked_fill(per_value(have.index_select(0, at).ne(want), g), 0);
+                }
+            }
+            return coo(self._indices().clone(), out.to(self.scalar_type()), self.sizes(), true);
+        }
+
+        // Of a CSR matrix over dimension 0, 1 or both: CSR, with an entry for
+        // every row or column that has one.
+        Tensor csr_reduce(const Tensor &self, at::IntArrayRef dims, bool keepdim, std::optional<at::ScalarType> dtype, bool prod)
+        {
+            TORCH_CHECK(keepdim, "reduction operations on CSR tensors with keepdim=False is unsupported");
+            TORCH_CHECK(self.layout() == at::kSparseCsr && self.dim() == 2 && self.dense_dim() == 0, prod ? "prod()" : "sum()",
+                        ": expected a CSR matrix, got ", self.layout(), " of size ", self.sizes());
+            const auto type = dtype.value_or(at::isIntegralType(self.scalar_type(), true) ? at::kLong : self.scalar_type());
+            bool summed[2] = {dims.empty(), dims.empty()};
+            for (int64_t d : dims)
+                summed[at::maybe_wrap_dim(d, 2)] = true;
+            if (!summed[0] && !summed[1])
+                return self.to(type);
+            const Tensor crow = self.crow_indices(), col = self.col_indices(), v = self.values().to(type);
+            const auto index = crow.options();
+            const std::vector<int64_t> size{summed[0] ? 1 : self.size(0), summed[1] ? 1 : self.size(1)};
+            auto result = [&](const Tensor &rows, const Tensor &cols, const Tensor &values)
+            { return at::_sparse_csr_tensor_unsafe(rows, cols, values, size, values.options().layout(at::kSparseCsr)); };
+            auto total = [&](int64_t n, const Tensor &to)
+            {
+                return prod ? at::ones({n}, v.options()).scatter_reduce_(0, to, v, "prod") : at::zeros({n}, v.options()).index_add_(0, to, v);
+            };
+            if (v.numel() == 0)
+                return result(at::zeros({size[0] + 1}, index), at::zeros({0}, index), at::zeros({0}, v.options()));
+            if (summed[0] && summed[1])
+                return result(at::arange(2, index), at::zeros({1}, index), (prod ? v.prod() : v.sum()).view({1}));
+            const int64_t n = size[summed[0]];
+            Tensor to = col, used;
+            if (summed[0])
+                used = at::zeros({n}, index).index_fill_(0, col, 1);
+            else
+            {
+                to = at::_convert_indices_from_csr_to_coo(crow, col)[0];
+                used = crow.narrow(0, 1, n).ne(crow.narrow(0, 0, n)).to(crow.scalar_type());
+            }
+            const Tensor at = used.nonzero().squeeze(1), values = total(n, to).index_select(0, at);
+            const int64_t nnz = at.size(0);
+            if (summed[0])
+                return result(at::arange(2, index).mul_(nnz), at.to(crow.scalar_type()), values);
+            return result(at::cat({at::zeros({1}, index), used.cumsum(0, crow.scalar_type())}), at::zeros({nnz}, index), values);
+        }
+        Tensor csr_sum_fn(const Tensor &self, at::IntArrayRef dims, bool keepdim, std::optional<at::ScalarType> dtype)
+        {
+            return csr_reduce(self, dims, keepdim, dtype, false);
+        }
+        Tensor csr_prod_fn(const Tensor &self, at::IntArrayRef dims, bool keepdim, std::optional<at::ScalarType> dtype)
+        {
+            return csr_reduce(self, dims, keepdim, dtype, true);
+        }
+
+        // beta * self + alpha * (a @ b) at the entries of self.
+        Tensor sampled_addmm_fn(const Tensor &self, const Tensor &a, const Tensor &b, const at::Scalar &beta, const at::Scalar &alpha)
+        {
+            TORCH_CHECK(self.layout() == at::kSparseCsr && self.dim() == 2 && a.layout() == at::kStrided && b.layout() == at::kStrided && a.dim() == 2 &&
+                            b.dim() == 2,
+                        "sampled_addmm: expected a CSR matrix and two dense matrices on webgpu");
+            TORCH_CHECK(a.size(1) == b.size(0) && a.size(0) == self.size(0) && b.size(1) == self.size(1), "sampled_addmm: self ", self.sizes(), ", mat1 ",
+                        a.sizes(), " and mat2 ", b.sizes(), " don't match");
+            TORCH_CHECK(a.scalar_type() == self.scalar_type() && b.scalar_type() == self.scalar_type(), "sampled_addmm: expected the same dtype, got ",
+                        self.scalar_type(), ", ", a.scalar_type(), " and ", b.scalar_type());
+            const Tensor crow = self.crow_indices(), col = self.col_indices(), idx = at::_convert_indices_from_csr_to_coo(crow, col), bt = b.t().contiguous();
+            Tensor v = beta.equal(0) ? at::zeros_like(self.values()) : self.values() * beta;
+            const int64_t nnz = self._nnz(), width = std::max<int64_t>(a.size(1), 1);
+            const int64_t step = std::max<int64_t>(kMaxProductBytes / (2 * width * static_cast<int64_t>(a.element_size())), 1);
+            for (int64_t s = 0; s < nnz; s += step)
+            {
+                const int64_t n = std::min(step, nnz - s);
+                const Tensor products = a.index_select(0, idx[0].narrow(0, s, n)).mul_(bt.index_select(0, idx[1].narrow(0, s, n)));
+                v.narrow(0, s, n).add_(products.sum(1), alpha);
+            }
+            return at::_sparse_csr_tensor_unsafe(crow.clone(), col.clone(), v, self.sizes(), v.options().layout(at::kSparseCsr));
+        }
+        Tensor &sampled_addmm_out_fn(const Tensor &self, const Tensor &a, const Tensor &b, const at::Scalar &beta, const at::Scalar &alpha, Tensor &out)
+        {
+            replace_compressed(out, sampled_addmm_fn(self, a, b, beta, alpha));
+            return out;
+        }
+
         Tensor flatten_indices_kernel(const Tensor &indices, at::IntArrayRef size) { return flat_indices(indices, size); }
 
         bool not_pinned(const Tensor &, std::optional<at::Device>) { return false; }
@@ -569,6 +771,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         m.impl("sparse_mask", TORCH_FN(sparse_mask_fn));
         m.impl("_sparse_mask_projection", TORCH_FN(sparse_mask_projection_fn));
         m.impl("_sparse_sparse_matmul", TORCH_FN(sparse_sparse_matmul_fn));
+        m.impl("_sparse_softmax", TORCH_FN(softmax_fn));
+        m.impl("_sparse_log_softmax", TORCH_FN(log_softmax_fn));
+        m.impl("_sparse_softmax_backward_data", TORCH_FN(softmax_backward_fn));
+        m.impl("_sparse_log_softmax_backward_data", TORCH_FN(log_softmax_backward_fn));
+        m.impl("_sparse_sum_backward", TORCH_FN(sum_backward_fn));
     }
 
     TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m)
@@ -576,6 +783,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         m.impl("add.out", TORCH_FN(csr_add_out_fn));
         m.impl("addmm.out", TORCH_FN(csr_addmm_out_fn));
         m.impl("addmv.out", TORCH_FN(csr_addmv_out_fn));
+        m.impl("_sparse_csr_sum.dim_dtype", TORCH_FN(csr_sum_fn));
+        m.impl("_sparse_csr_prod.dim_dtype", TORCH_FN(csr_prod_fn));
+        m.impl("sparse_sampled_addmm", TORCH_FN(sampled_addmm_fn));
+        m.impl("sparse_sampled_addmm.out", TORCH_FN(sampled_addmm_out_fn));
         m.impl("is_pinned", TORCH_FN(not_pinned));
     }
 }

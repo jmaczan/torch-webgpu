@@ -154,9 +154,30 @@ CASES = {
     "csr_sel": lambda d: csr(d)[1],
     "csr_addmm": lambda d: torch.addmm(torch.ones(3,5,device=d),csr(d),M.to(d),beta=2,alpha=3),
     "csr_g": lambda d: grad(d,lambda a,b: (a.to_sparse_csr()@b).square().sum(),X,M),
+    "softmax0": lambda d: torch.sparse.softmax(sp(d),0),
+    "softmax_3d": lambda d: torch.sparse.softmax(Z3.to(d).to_sparse(),1),
+    "softmax_big": lambda d: torch.sparse.softmax(X.to(d).to_sparse()*200,1),
+    "logsm_hyb": lambda d: torch.sparse.log_softmax(torch.sparse_coo_tensor(i.to(d),hv.to(d),(3,4,6)),0),
+    "softmax_hyb_dense": lambda d: torch.sparse.softmax(torch.sparse_coo_tensor(i.to(d),hv.to(d),(3,4,6)),2),
+    "softmax_huge": lambda d: torch.sparse.softmax(torch.sparse_coo_tensor(i.to(d)*100000,v.to(d),(10**6,10**6)),1).coalesce().values(),
+    "g_sm0": lambda d: grad(d,lambda a: torch.sparse.softmax(a.to_sparse(),0).to_dense().square().sum(),X),
+    "g_logsm": lambda d: grad(d,lambda a: torch.sparse.log_softmax(a.to_sparse(),1).to_dense().square().sum(),X),
+    "g_sm_hyb": lambda d: grad(d,lambda a: torch.sparse.softmax(torch.sparse_coo_tensor(i.to(d),a,(3,4,6)),2).to_dense().square().sum(),hv),
+    "g_sum1": lambda d: grad(d,lambda a: torch.sparse.sum(a.to_sparse(),1).to_dense().square().sum(),X),
+    "g_sum_hyb": lambda d: grad(d,lambda a: torch.sparse.sum(torch.sparse_coo_tensor(i.to(d),a,(3,4,6)),(0,2)).to_dense().square().sum(),hv),
+    "g_sum_all_sparse": lambda d: grad(d,lambda a: torch.sparse.sum(torch.sparse_coo_tensor(i.to(d),a,(3,4,6)),(0,1)).square().sum(),hv),
+    "csr_sumd1": lambda d: csr(d).sum(dim=1,keepdim=True),
+    "csr_sumd01": lambda d: csr(d).sum(dim=(0,1),keepdim=True),
+    "csr_sumd_int": lambda d: (X*9).int().to(d).to_sparse_csr().sum(dim=0,keepdim=True),
+    "csr_sumd1_gap": lambda d: torch.tensor([[0.,0,0],[1,0,2],[0,0,0],[0,0,3]],device=d).to_sparse_csr().sum(dim=1,keepdim=True),
+    "csr_sumd_none": lambda d: torch.zeros(3,4,device=d).to_sparse_csr().sum(dim=0,keepdim=True),
+    "csr_coo_gap": lambda d: torch.tensor([[0.,0,0],[1,0,2],[0,0,0],[0,0,3],[0,0,0]],device=d).to_sparse_csr().to_sparse(),
+    "csr_coo_batch": lambda d: torch.tensor([[[0.,0,5],[1,0,0]],[[0,0,0],[1,2,0]]],device=d).to_sparse_csr().to_sparse(),
+    "csr_prod0": lambda d: torch.ops.aten._sparse_csr_prod(csr(d),[0],True),
+    "csr_prod": lambda d: torch.ops.aten._sparse_csr_prod(csr(d),[1],True),
+    "csr_sampled": lambda d: torch.sparse.sampled_addmm(csr(d),M[:3].to(d),torch.ones(5,4,device=d),beta=.5,alpha=2),
     "coo_mm_csr": lambda d: sp(d)@M.to(d).to_sparse(),
 }
-FALLBACK = ['csr_sumd', 'g_sm', 'g_sum', 'logsm', 'softmax']  # partly on the CPU
 
 
 def parts(x):
@@ -179,7 +200,7 @@ def test_like_cpu(name):
         assert meta == ref_meta
         assert coalesced >= ref_coalesced  # (knowing more than the CPU is fine)
         torch.testing.assert_close(x, y, atol=1e-5, rtol=1e-5, equal_nan=True)
-    assert name in FALLBACK or not fallback
+    assert not fallback
 
 
 def test_large():

@@ -147,10 +147,11 @@ namespace torch_webgpu::ops
                         "repeats has to be Long or Int tensor");
             if (repeats.numel() == 0)
                 return at::empty({0}, repeats.options());
-            TORCH_CHECK(repeats.min().item<int64_t>() >= 0, "repeats can not be negative");
             Tensor cum = repeats.cumsum(0);
-            const int64_t total = output_size ? output_size->expect_int() : cum[-1].item<int64_t>();
-            TORCH_CHECK(!output_size || cum[-1].item<int64_t>() == total, "allocated size does not match required size");
+            const Tensor read = at::stack({repeats.min().to(at::kLong), cum[-1].to(at::kLong)}).cpu(); // one transfer
+            const int64_t total = read.data_ptr<int64_t>()[1];
+            TORCH_CHECK(read.data_ptr<int64_t>()[0] >= 0, "repeats can not be negative");
+            TORCH_CHECK(!output_size || output_size->expect_int() == total, "allocated size does not match required size");
             Tensor pos = at::arange(total, repeats.options());
             return at::searchsorted(cum, pos, /*out_int32=*/repeats.scalar_type() == at::kInt, /*right=*/true);
         }
