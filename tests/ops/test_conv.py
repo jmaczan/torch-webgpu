@@ -58,3 +58,15 @@ def test_conv2d_noncontiguous_input():
     x = torch.randn(2, 8, 16, 16).permute(0, 1, 3, 2)
     w = torch.randn(8, 8, 3, 3)
     torch.testing.assert_close(F.conv2d(x.to(D), w.to(D), padding=1).cpu(), F.conv2d(x, w, padding=1), atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.parametrize("nd", [1, 2, 3])
+@pytest.mark.parametrize("arg", [0, 1, 2])
+def test_strided_operands(nd, arg):
+    """Input, weight or bias being a strided view (the bias used to be read
+    as if contiguous)."""
+    f = getattr(torch.nn.functional, f"conv{nd}d")
+    ts = [torch.randn(2, 3, *[6] * nd), torch.randn(4, 3, *[3] * nd), torch.randn(4)]
+    dev = [t.to("webgpu") for t in ts]
+    dev[arg] = torch.stack([ts[arg], ts[arg] + 9], -1).to("webgpu")[..., 0]
+    torch.testing.assert_close(f(*dev).cpu(), f(*ts), atol=1e-4, rtol=1e-4)

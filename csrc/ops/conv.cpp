@@ -246,7 +246,7 @@ namespace torch_webgpu::ops
             cg.Z = g.G;
             cg.operands = {{"x", x}, {"w", w}, {"out", out, true}};
             if (has_bias)
-                cg.operands.push_back({"bias", *bias});
+                cg.operands.push_back({"bias", bias->contiguous()}); // indexed as ld_bias(co)
             cg.params = conv_params(g, x, w, Tensor());
             cg.load_a = std::string(kConvLets) +
                         "    let gi = z;\n    let c = k / (KH * KW);\n    let r = k % (KH * KW);\n"
