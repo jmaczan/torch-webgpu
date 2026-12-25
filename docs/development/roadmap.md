@@ -29,12 +29,13 @@ Phases: (1) completeness and correctness, (2) per-op performance,
   decode attention.
 - Tests: OpInfo eager / gradients / compiled, compiler fuzzer, targeted op
   suites, runtime, e2e models, C++ gtests; GPU profiler; `benchmarks/suite.py`.
-- CI (`.github/workflows/tests.yml`): Dawn builds and caches; the last
-  failures (conv2d float16 reference on the runner's CPU, OpenGL ES
-  compatibility-mode workgroup limits under `TORCH_WEBGPU_LIMITS=default`)
-  are fixed in Dec 2026; confirm green. Wheels: Linux Dawn now builds like
-  the tests job; auditwheel repair (Linux) still failed once, its output is
-  now annotated.
+- CI (`.github/workflows/tests.yml`): green on both matrix entries. Wheels:
+  Linux Dawn now builds like the tests job; auditwheel repair (Linux) still
+  failed once, its output is now annotated.
+- Fused optimizers and GradScaler; Bessel, Airy, orthogonal polynomial and
+  incomplete gamma functions; complex64 math and matrix products; FFTs of
+  any length (`csrc/kernels/fft.cpp`); Cholesky, LU, triangular solves,
+  solve / inv / det (`csrc/kernels/factor.cpp`, float32).
 - Sampling: vocabulary-size softmax, cumsum and top-k no longer run as one
   workgroup per row (softmax 265 -> 40 us, cumsum 345 -> 22 us, top-50
   268 -> 144 us over 152k); sampled generate is now bound by Hugging Face's
@@ -43,8 +44,8 @@ Phases: (1) completeness and correctness, (2) per-op performance,
 
 ## Next steps
 
-1. **CI green** on both matrix entries; then add macOS (Metal) and Windows
-   (D3D12) jobs, and the nightly slow tier.
+1. **CI**: add macOS (Metal) and Windows (D3D12) jobs, and the nightly slow
+   tier.
 2. **Prefill attention**: the flash kernel runs at ~6 TFLOPS (d=64, causal
    2048) after K / V register prefetch; time splits about evenly between
    the QK dot products, the PV products and per-tile overhead (row
@@ -67,14 +68,18 @@ Phases: (1) completeness and correctness, (2) per-op performance,
    (bf16 Qwen2.5-0.5B: ~1.7 ms pipelined per step vs ~0.6 ms to stream the
    weights). Submits go out early when the GPU is idle
    (`TORCH_WEBGPU_MIN_BATCH`), which cut synced-step latency ~10%.
-5. **Eager completeness gaps** (currently CPU fallback): linalg
-   decompositions, FFT (stft for audio models), complex dtypes, special
-   functions pass 2 (Bessel, orthogonal polynomials, igamma), ctc_loss,
-   segment_reduce, sparse.
-6. **Robustness**: a rare segfault at process exit (mitigated by draining the
-   queue at exit; seen again in Dec 2026 during back-to-back model runs, not
-   reproducible on rerun) and a one-off hang seen once in the compiler tests;
-   recheck the Dawn lazy-clear race workaround when upgrading Dawn.
+5. **Eager completeness gaps** (currently CPU fallback): QR, eigh, SVD, eig,
+   lstsq, LDL, matrix_exp; complex linalg, cumsum / cumprod and
+   scatter; ctc_loss, segment_reduce, gamma / poisson / binomial sampling,
+   quantization, sparse. `python scripts/op_coverage.py --missing` lists all.
+   LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the
+   CPU (Dec 2026, on a GPU shared with another job; re-measure). The panel
+   shader is ~2/3 of it: one workgroup, so a wider split needs
+   communication-avoiding pivoting.
+6. **Robustness**: a one-off hang seen once in the compiler tests; recheck
+   the Dawn lazy-clear race workaround when upgrading Dawn. (The segfault at
+   process exit was the NVIDIA driver's background shader compiler racing
+   with exit(); the device is now destroyed first.)
 7. **bf16 compiled exactness**: compiled bf16 generation can differ from
    eager at near-tied logits (Qwen3-0.6B first token: top-2 gap of one bf16
    ulp; GPT-2 after 28 tokens), since Inductor computes fused intermediates
