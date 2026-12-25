@@ -158,11 +158,27 @@ namespace torch_webgpu::ops
             return w.reshape(out_shape);
         }
 
+        bool implicit_ok(const Tensor &x, const Tensor &w, size_t nd, bool transposed);
+        Tensor conv2d_implicit_grad_input(const Tensor &go, const Tensor &x, const Tensor &w, const Ints &stride,
+                                          const Ints &padding, const Ints &dilation, int64_t groups);
+
         Tensor conv_transposed_forward(const Tensor &input, const Tensor &weight, const std::optional<Tensor> &bias,
                                        const Ints &stride, const Ints &padding, const Ints &dilation,
                                        const Ints &output_padding, int64_t groups)
         {
             Ints ksize(weight.sizes().begin() + 2, weight.sizes().end());
+            if (implicit_ok(input, weight, ksize.size(), false))
+            {
+                // The same computation as a convolution's input gradient.
+                Ints shape{input.size(0), weight.size(1) * groups};
+                for (size_t d = 0; d < ksize.size(); ++d)
+                    shape.push_back((input.size(2 + d) - 1) * stride[d] - 2 * padding[d] + dilation[d] * (ksize[d] - 1) + output_padding[d] + 1);
+                Tensor like = at::empty({1}, input.options()).expand(shape);
+                Tensor out = conv2d_implicit_grad_input(input, like, weight, stride, padding, dilation, groups);
+                if (bias.has_value() && bias->defined())
+                    out.add_(bias->view({1, -1, 1, 1}));
+                return out;
+            }
             Tensor xin = transposed_input(input, ksize, stride, padding, dilation, output_padding);
             Ints ones(ksize.size(), 1), zeros(ksize.size(), 0);
             return conv_forward(xin, transposed_weight(weight, groups), bias, ones, zeros, dilation, groups);
@@ -290,6 +306,9 @@ namespace torch_webgpu::ops
                                           const Ints &padding, const Ints &dilation, int64_t groups)
         {
             auto g = geom2d(x, w, stride, padding, dilation, groups);
+            // (a transposed convolution's output_padding can exceed the stride)
+            g.OH = go.size(2);
+            g.OW = go.size(3);
             Tensor gi = at::empty(x.sizes(), x.options().memory_format(at::MemoryFormat::Contiguous));
             if (gi.numel() == 0)
                 return gi;
@@ -415,9 +434,7 @@ namespace torch_webgpu::ops
 
             Tensor gi, gw, gb;
             const bool implicit = implicit_ok(x, weight, nd, transposed) && go.scalar_type() == x.scalar_type();
-            // (With few input channels the input-grad GEMM's M = C/G would
-            // waste most of its 64-row tiles: the transposed-conv path is faster.)
-            if (output_mask[0] && implicit && x.size(1) / groups >= 16)
+            if (output_mask[0] && implicit)
             {
                 gi = conv2d_implicit_grad_input(go, x, weight, stride, padding, dilation, groups);
                 if (!batched)

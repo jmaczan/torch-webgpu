@@ -15,6 +15,7 @@
 #include "kernels/elementwise.h"
 #include "kernels/spatial.h"
 #include "ops/common.h"
+#include "ops/pool.h"
 
 #include <cmath>
 
@@ -25,7 +26,6 @@ namespace torch_webgpu::ops
 
     namespace
     {
-        Ints vec(at::IntArrayRef a) { return a.vec(); }
         Ints vec(c10::SymIntArrayRef a) { return C10_AS_INTARRAYREF_SLOW(a).vec(); }
 
         Ints expand2(at::IntArrayRef p, size_t n, Ints def = {})
@@ -482,17 +482,8 @@ namespace torch_webgpu::ops
         {
             Tensor x = as4d(self), go = as4d(grad);
             auto g = pool2d_geometry(x, k, st, pad, {}, ceil);
-            const int64_t N = x.size(0), C = x.size(1), KK = g.k[0] * g.k[1];
-            Tensor scaled = go / avg_divisor(x, g, count_include_pad, divisor_override);          // [N, C, oh, ow]
-            Tensor cols = scaled.reshape({N, C, 1, g.oh * g.ow}).expand({N, C, KK, g.oh * g.ow}); // every tap
-            const int64_t Hp = x.size(2) + 2 * g.pad[0] + g.eh, Wp = x.size(3) + 2 * g.pad[1] + g.ew;
-            Tensor map = col_index_map(Hp, Wp, g.k, g.dil, g.st, x.options()); // [KK, L]
-            Tensor out = at::zeros({N, C, Hp * Wp}, go.options());
-            const int64_t L = KK * g.oh * g.ow;
-            out.scatter_add_(2, map.reshape({1, 1, L}).expand({N, C, L}), cols.reshape({N, C, L}));
-            Tensor gi = out.view({N, C, Hp, Wp})
-                            .slice(2, g.pad[0], g.pad[0] + x.size(2))
-                            .slice(3, g.pad[1], g.pad[1] + x.size(3))
+            Tensor gi = window_sum_adjoint(go / avg_divisor(x, g, count_include_pad, divisor_override), x.sizes().slice(2),
+                                           {g.k[0], g.k[1]}, {g.st[0], g.st[1]}, {g.pad[0], g.pad[1]})
                             .contiguous();
             return self.dim() == 3 ? gi.squeeze(0) : gi;
         }
@@ -693,13 +684,6 @@ namespace torch_webgpu::ops
         }
 
         // ---------------------------------------------------- upsampling
-        Ints out_shape_of(const Tensor &x, const Ints &spatial)
-        {
-            Ints s(x.sizes().begin(), x.sizes().end() - spatial.size());
-            s.insert(s.end(), spatial.begin(), spatial.end());
-            return s;
-        }
-
 #define WG_UPSAMPLE_LINEAR(NAME, ND, MATRIX, SCALE_PARAMS, SCALE_LIST)                                              \
     Tensor NAME##_fn(const Tensor &self, c10::SymIntArrayRef out_size, bool align_corners SCALE_PARAMS)             \
     {                                                                                                               \

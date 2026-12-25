@@ -56,3 +56,50 @@ def test_lazy_modules(move_first):
     y.sum().backward()
     ref = copy.deepcopy(m).cpu().train()
     torch.testing.assert_close(y.detach().cpu(), ref(x).detach(), atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("kw", [{"kernel_size": 1000, "ceil_mode": True}, {"kernel_size": (5, 3), "stride": (2, 3), "padding": (2, 1)},
+                                {"kernel_size": 3, "stride": 2, "padding": 1, "count_include_pad": False, "ceil_mode": True},
+                                {"kernel_size": 2, "stride": 3, "divisor_override": 7}])
+def test_avg_pool_gradient(kw):
+    """EfficientNet pools 8 x 8 maps with a kernel of its channel count."""
+    x = torch.randn(2, 3, 8, 11)
+    grads = []
+    for dev in ("cpu", D):
+        a = x.to(dev).detach().requires_grad_()
+        y = F.avg_pool2d(a, **kw)
+        (y * torch.arange(y.numel(), device=dev).view(y.shape).cos()).sum().backward()
+        grads.append(a.grad.cpu())
+    torch.testing.assert_close(grads[1], grads[0])
+
+
+def test_avg_pool_gradient_keeps_nan_local():
+    g = torch.ones(1, 1, 4, 4, device=D)
+    g[0, 0, 0, 0] = float("nan")
+    x = torch.ones(1, 1, 8, 8, device=D, requires_grad=True)
+    F.avg_pool2d(x, 2).backward(g)
+    assert x.grad.isnan().sum() == 4 and x.grad[0, 0, :2, :2].isnan().all()
+
+
+def test_input_gradient_of_a_large_image():
+    """No patch buffer (2.5 GB here) for the first convolution of a ResNet."""
+    x = torch.randn(1, 3, 448, 448, device=D, requires_grad=True)
+    before = torch.webgpu.max_memory_allocated()
+    F.conv2d(x, torch.randn(64, 3, 7, 7, device=D), stride=2, padding=3).sum().backward()
+    assert x.grad.isfinite().all() and torch.webgpu.max_memory_allocated() < max(before, 200 << 20)
+
+
+@pytest.mark.parametrize("kw", [{"stride": 2, "padding": 1, "output_padding": 1}, {"stride": 3, "dilation": 2, "groups": 2}, {"stride": 1, "dilation": 3, "output_padding": 2}, {"padding": 4}])
+def test_transposed_convolution(kw):
+    g = kw.get("groups", 1)
+    x, w, b = torch.randn(2, 6, 9, 7), torch.randn(6, 4 // g * 2, 4, 3), torch.randn(4 // g * 2 * g)
+    if "padding" in kw and kw["padding"] == 4:
+        w = torch.randn(6, 8, 9, 9)
+    res = []
+    for dev in ("cpu", D):
+        a = [t.to(dev).detach().requires_grad_() for t in (x, w, b)]
+        y = F.conv_transpose2d(*a, **kw)
+        (y * torch.arange(y.numel(), device=dev).view(y.shape).cos()).sum().backward()
+        res.append([y.detach().cpu()] + [t.grad.cpu() for t in a])
+    for p, q in zip(*res):
+        torch.testing.assert_close(q, p, atol=1e-4, rtol=1e-4)

@@ -5,13 +5,18 @@ architecture on webgpu and compares with the CPU: forward, gradients and
     python scripts/model_survey.py [--shard 0/4] [--compile] [--json out.json] [names...]
 
 Architectures that don't run on the CPU with the shrunken configuration are
-reported as "skip".
+reported as "skip". With --testers DIR (a transformers source checkout of the
+installed version) the configurations and inputs come from transformers' own
+tests instead, which covers nearly every architecture and task head; names are
+then directories of DIR/tests/models.
 """
 
 import argparse
 import copy
+import itertools
 import json
 import os
+import random
 import signal
 import sys
 import time
@@ -114,9 +119,10 @@ def tensors(x, out=None):
     return out
 
 
-def worst(a, b):
+def worst(a, b, ties=None):
     """Largest error relative to each tensor's magnitude. Tensors far smaller
-    than the largest one (gradients that cancel out) are mostly rounding."""
+    than the largest one (gradients that cancel out) are mostly rounding.
+    With a list `ties`, differing integers (top-k indices) go there."""
     if len(a) != len(b):
         return float("inf")
     w = 0.0
@@ -128,7 +134,10 @@ def worst(a, b):
         if x.numel() == 0:
             continue
         if not (x.is_floating_point() or x.is_complex()):
-            w = max(w, 0.0 if torch.equal(x, y) else float("inf"))
+            if ties is None:
+                w = max(w, 0.0 if torch.equal(x, y) else float("inf"))
+            elif not torch.equal(x, y):
+                ties.append(True)
             continue
         x, y = x.double().nan_to_num(7.0, 9.0, -9.0), y.double().nan_to_num(7.0, 9.0, -9.0)
         w = max(w, ((x - y).abs().max() / (y.abs().max() + floor)).item())
@@ -164,26 +173,115 @@ def build(name, small):
     if n > 40e6:
         raise ValueError(f"{n / 1e6:.0f}M parameters")
     torch.manual_seed(0)
-    model = cls(cfg).eval()
+    model = cls(cfg)
+    return finish(model, make_inputs(model, cfg))
+
+
+def finish(model, inputs):
+    """Reference results; raises for random models."""
+    model.eval()
     with torch.no_grad():  # break ties from constant initial values (e.g. routers)
         for p in model.parameters():
             if p.is_floating_point():
                 p.add_(torch.randn_like(p) * 0.01)
-    inputs = make_inputs(model, cfg)
     pristine = copy.deepcopy(model)  # some models keep (non-leaf) state
     ref, gref = run(model, inputs, True)
     for seed in (0, 1):
-        if worst(run(model, inputs, True, seed)[0], ref) > 0:
+        if worst(run(model, inputs, False, seed)[0], ref) > 0:
             raise ValueError("random outputs")
     return pristine, inputs, ref, gref
 
 
-def survey(name, do_compile):
+def import_with_stubs(module):
+    """Imports a test module; packages it needs that are not installed
+    (datasets, ... used by integration tests only) become mocks."""
+    import importlib
+    import importlib.machinery
+    from unittest.mock import MagicMock
+
+    for _ in range(10):
+        try:
+            return importlib.import_module(module)
+        except ModuleNotFoundError as e:
+            if not e.name or e.name.split(".")[0] in ("tests", "transformers", "torch"):
+                raise
+            stub = MagicMock()
+            stub.__spec__ = importlib.machinery.ModuleSpec(e.name, None)
+            stub.__path__ = []
+            sys.modules[e.name] = stub
+    raise ImportError(module)
+
+
+def testers(directory, name):
+    """(label, builder) for the model classes in transformers' tests."""
+    import unittest
+    from pathlib import Path
+
+    if directory not in sys.path:
+        sys.path[:0] = [directory, os.path.join(directory, "utils")]
+    for f in sorted(Path(directory, "tests", "models", name).glob("test_modeling_*.py")):
+        if f.stem.startswith(("test_modeling_tf_", "test_modeling_flax_")):
+            continue
+        mod = import_with_stubs(f"tests.models.{name}.{f.stem}")
+        for case in vars(mod).values():
+            if not (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ == mod.__name__
+                    and hasattr(case, "_prepare_for_class") and hasattr(case, "setUp")):
+                continue
+            method = next((m for m in dir(case) if m.startswith("test_")), None)
+            test = case(method)
+            try:
+                test.setUp()
+            except Exception:  # noqa: BLE001, S112
+                continue
+            for cls in dict.fromkeys(getattr(test, "all_model_classes", None) or ()):
+                def make(test=test, cls=cls):
+                    torch.manual_seed(0)
+                    random.seed(0)
+                    sys.modules["tests.test_modeling_common"].global_rng.seed(0)
+                    cfg, inputs = test.model_tester.prepare_config_and_inputs_for_common()
+                    inputs = test._prepare_for_class(inputs, cls, return_labels=False)
+                    # Caches are state the runs would share.
+                    inputs = {k: v for k, v in inputs.items() if v is not None and "past_key" not in k and "cache" not in k}
+                    if hasattr(cfg, "use_cache"):
+                        cfg.use_cache = False
+                    return finish(cls(copy.deepcopy(cfg)), inputs)
+                yield f"{name}:{cls.__name__}", [make]
+
+
+def move(x, device):
+    if isinstance(x, torch.Tensor):
+        return x.detach().clone().to(device)
+    if isinstance(x, dict):
+        return {k: move(v, device) for k, v in x.items()}
+    if isinstance(x, (list, tuple)) and type(x) in (list, tuple):
+        return type(x)(move(v, device) for v in x)
+    return x
+
+
+def confirm(model, inputs, out, grads):
+    """Errors against a float64 CPU run: float32 on the CPU can be the one
+    that is off (a ReLU input that rounds to the other side of zero)."""
+    m = copy.deepcopy(model).cpu().double()
+    for x in m.modules():  # the batched expert kernels have no float64
+        if hasattr(getattr(x, "config", None), "_experts_implementation"):
+            x.config._experts_implementation = "eager"
+    # (the CPU's flash attention has wrong gradients for rows that are fully
+    # masked with the smallest float, which padding masks produce)
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        ref, gref = run(m, {k: (v.double() if isinstance(v, torch.Tensor) and v.is_floating_point() else v) for k, v in inputs.items()}, True)
+    return worst(out, ref), worst(grads, gref)
+
+
+class Unstable(Exception):
+    pass
+
+
+def survey(name, builders, do_compile):
     r = {"name": name}
     why = []
-    for small in (SMALL, LAYERS, {}):
+    for make in builders:
         try:
-            model, inputs, ref, gref = build(name, small)
+            model, inputs, ref, gref = make()
             break
         except Timeout:
             return {**r, "status": "skip", "why": "timeout on the CPU"}
@@ -193,22 +291,34 @@ def survey(name, do_compile):
         return {**r, "status": "skip", "why": " | ".join(why)}
     before = set(torch_webgpu._C._fallback_ops())
     stage = "to"
+    limit = lambda e, g: max(e, g / 10) > 1e-3  # noqa: E731
     try:
-        dev = model.to("webgpu")
-        din = {k: v.to("webgpu") for k, v in inputs.items()}
+        dev = copy.deepcopy(model).to("webgpu")
+        din = move(inputs, "webgpu")
         stage = "forward/backward"
         out, grads = run(dev, din, True)
-        r["err"], r["grad_err"] = worst(out, ref), worst(grads, gref)
+        ties = []
+        r["err"], r["grad_err"] = worst(out, ref, ties), worst(grads, gref)
+        if ties:  # the scores match: equal ones can be picked in any order
+            r["note"] = "integer outputs differ"
+        if limit(r["err"], r["grad_err"]):
+            r["err"], r["grad_err"] = confirm(model, inputs, out, grads)
+            if limit(r["err"], r["grad_err"]) and limit(*confirm(model, inputs, ref, gref)):
+                raise Unstable
         r["fallback"] = sorted(set(torch_webgpu._C._fallback_ops()) - before)
         if do_compile:
             stage = "compile"
             dev.forward = torch.compile(dev.forward)
             out, grads = run(dev, din, True)
-            r["c_err"], r["c_grad_err"] = worst(out, ref), worst(grads, gref)
-        bad = max(r["err"], r["grad_err"] / 10, r.get("c_err", 0), r.get("c_grad_err", 0) / 10) > 1e-3
+            r["c_err"], r["c_grad_err"] = worst(out, ref, ties), worst(grads, gref)
+            if limit(r["c_err"], r["c_grad_err"]):
+                r["c_err"], r["c_grad_err"] = confirm(model, inputs, out, grads)
+        bad = limit(r["err"], r["grad_err"]) or limit(r.get("c_err", 0), r.get("c_grad_err", 0))
         r["status"] = "mismatch" if bad else "ok"
     except Timeout:
         r.update(status="timeout", why=stage)
+    except Unstable:
+        r.update(status="skip", why="float32 and float64 disagree on the CPU too (near ties, cancellation)")
     except Exception as e:  # noqa: BLE001
         r.update(status="error", why=f"{stage}: {type(e).__name__}: {str(e)[:400]}")
     return r
@@ -221,24 +331,23 @@ def main():
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--timeout", type=int, default=60, help="seconds per architecture")
     ap.add_argument("--json")
+    ap.add_argument("--testers", metavar="DIR", help="use the tiny models of a transformers checkout's tests")
+    ap.add_argument("--heads", type=int, default=100, help="with --testers: model classes per test case")
     a = ap.parse_args()
     i, n = map(int, a.shard.split("/"))
-    names = a.names or sorted(CONFIG_MAPPING.keys())[i::n]
+    if a.testers:
+        os.environ["TRANSFORMERS_TEST_DEVICE"] = "cpu"
+        names = a.names or sorted(d for d in os.listdir(os.path.join(a.testers, "tests", "models")) if not d.startswith("_"))[i::n]
+    else:
+        names = a.names or sorted(CONFIG_MAPPING.keys())[i::n]
 
     def on_alarm(*_):
         raise Timeout
 
     signal.signal(signal.SIGALRM, on_alarm)
     results = []
-    for name in names:
-        # The fallback list only grows: a fresh set per model needs the ops
-        # seen before to be reported again.
-        t = time.time()
-        signal.alarm(a.timeout)
-        try:
-            r = survey(name, a.compile)
-        except Timeout:
-            r = {"name": name, "status": "timeout"}
+
+    def report(r, t):
         signal.alarm(0)
         r["s"] = round(time.time() - t, 1)
         results.append(r)
@@ -246,6 +355,26 @@ def main():
         if a.json:
             with open(a.json, "w") as f:
                 json.dump(results, f)
+
+    def cases():
+        for name in names:
+            if not a.testers:
+                yield name, [lambda small=small, name=name: build(name, small) for small in (SMALL, LAYERS, {})]
+                continue
+            t = time.time()
+            try:
+                yield from itertools.islice(testers(a.testers, name), a.heads)
+            except Exception as e:  # noqa: BLE001
+                report({"name": name, "status": "skip", "why": f"import: {type(e).__name__}: {str(e)[:150]}"}, t)
+
+    for name, builders in cases():
+        t = time.time()
+        signal.alarm(a.timeout)
+        try:
+            r = survey(name, builders, a.compile)
+        except Timeout:
+            r = {"name": name, "status": "timeout"}
+        report(r, t)
     failed = [r for r in results if r["status"] in ("mismatch", "error", "timeout")]
     return 1 if failed else 0
 

@@ -21,9 +21,37 @@
 #include <numeric>
 
 #include "ops/common.h"
+#include "ops/pool.h"
 
 namespace torch_webgpu::ops
 {
+    at::Tensor window_sum_adjoint(at::Tensor grad, at::IntArrayRef in, at::IntArrayRef kernel, at::IntArrayRef stride,
+                                  at::IntArrayRef padding)
+    {
+        const auto lopt = grad.options().dtype(at::kLong);
+        const int64_t nd = static_cast<int64_t>(in.size());
+        for (int64_t d = 0; d < nd; ++d)
+        {
+            // Position p is covered by outputs first(p) .. last(p), at most
+            // `most` of them. (A gather and not a 0 / 1 matrix product, which
+            // would spread NaN and Inf over the whole line.)
+            const int64_t dim = grad.dim() - nd + d, out = grad.size(dim), k = kernel[d], s = stride[d];
+            const int64_t most = std::min(out, (k - 1) / s + 1);
+            at::Tensor p = at::arange(in[d], lopt).add_(padding[d]).unsqueeze(1);
+            at::Tensor first = at::floor_divide(p - k + s, s).clamp_min_(0), last = at::floor_divide(p, s).clamp_max_(out - 1);
+            at::Tensor idx = first + at::arange(most, lopt);
+            at::Tensor valid = idx.le(last);
+            std::vector<int64_t> shape(grad.sizes().begin(), grad.sizes().end()), mask(grad.dim() + 1, 1);
+            shape[dim] = in[d];
+            shape.insert(shape.begin() + dim + 1, most);
+            mask[dim] = in[d];
+            mask[dim + 1] = most;
+            grad = grad.index_select(dim, idx.clamp_max_(out - 1).flatten()).view(shape);
+            grad = grad.masked_fill(valid.logical_not().view(mask), 0).sum(dim + 1);
+        }
+        return grad;
+    }
+
     using at::Tensor;
     using Ints = std::vector<int64_t>;
 
@@ -247,65 +275,14 @@ namespace torch_webgpu::ops
                 out = out.trunc();
             return unbatch(out.to(self.scalar_type()), self, nd);
         }
-        // Flat padded positions of every window tap: [K, L].
-        Tensor tap_map(const Geometry &g, const Ints &padded, const at::TensorOptions &lopt)
-        {
-            Ints pstride(g.nd, 1);
-            for (int64_t d = static_cast<int64_t>(g.nd) - 2; d >= 0; --d)
-                pstride[d] = pstride[d + 1] * padded[d + 1];
-            Tensor pos = at::zeros({}, lopt);
-            // dims: [k0, k1, ..., o0, o1, ...]
-            const size_t nd = g.nd;
-            for (size_t d = 0; d < nd; ++d)
-            {
-                Ints ks(2 * nd, 1), os(2 * nd, 1);
-                ks[d] = g.k[d];
-                os[nd + d] = g.out[d];
-                Tensor kk = at::arange(g.k[d], lopt).view(ks), oo = at::arange(g.out[d], lopt).view(os);
-                pos = pos + (oo * g.st[d] + kk * g.dil[d]) * pstride[d];
-            }
-            int64_t K = 1, L = 1;
-            for (size_t d = 0; d < nd; ++d)
-            {
-                K *= g.k[d];
-                L *= g.out[d];
-            }
-            Ints full;
-            for (size_t d = 0; d < nd; ++d)
-                full.push_back(g.k[d]);
-            for (size_t d = 0; d < nd; ++d)
-                full.push_back(g.out[d]);
-            return pos.expand(full).reshape({K, L});
-        }
         Tensor avg_pool_nd_backward(const Tensor &grad, const Tensor &self, size_t nd, at::IntArrayRef k,
                                     at::IntArrayRef st, at::IntArrayRef pad, bool ceil, bool count_include_pad,
                                     std::optional<int64_t> divisor_override)
         {
             Tensor x = batched(self, nd), go = batched(grad, nd);
             auto g = geometry(x, nd, k, st, pad, {}, ceil);
-            const int64_t N = x.size(0), C = x.size(1);
-            int64_t K = 1, L = 1, P = 1;
-            Ints padded;
-            for (size_t d = 0; d < nd; ++d)
-            {
-                K *= g.k[d];
-                L *= g.out[d];
-                padded.push_back(g.in[d] + 2 * g.pad[d] + g.extra[d]);
-                P *= padded.back();
-            }
-            Tensor scaled = go / avg_divisor(x, g, count_include_pad, divisor_override);
-            Tensor out = at::zeros({N, C, P}, go.options());
-            if (out.numel() > 0 && L > 0)
-            {
-                Tensor cols = scaled.reshape({N, C, 1, L}).expand({N, C, K, L}).reshape({N, C, K * L});
-                Tensor map = tap_map(g, padded, x.options().dtype(at::kLong)).reshape({1, 1, K * L}).expand({N, C, K * L});
-                out.scatter_add_(2, map, cols);
-            }
-            Ints full{N, C};
-            full.insert(full.end(), padded.begin(), padded.end());
-            Tensor gi = out.view(full);
-            for (size_t d = 0; d < nd; ++d)
-                gi = gi.narrow(2 + d, g.pad[d], g.in[d]);
+            Tensor gi = window_sum_adjoint(go / avg_divisor(x, g, count_include_pad, divisor_override),
+                                           x.sizes().slice(2), {g.k.data(), nd}, {g.st.data(), nd}, {g.pad.data(), nd});
             return unbatch(gi.contiguous(), self, nd);
         }
 
