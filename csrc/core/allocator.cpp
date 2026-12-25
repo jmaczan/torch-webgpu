@@ -68,16 +68,19 @@ namespace torch_webgpu::core
                         stats_.reserved_bytes -= static_cast<int64_t>(cap);
                     pool_.clear();
                 }
-                // Dawn frees the memory of dropped buffers when a submission
-                // made after the drop has finished, and only when it is
-                // ticked: without this the next allocation could still fail.
+                // Dawn frees the memory of dropped buffers when it notices that
+                // a later submission has finished, which it does one submission
+                // late: without these two the next allocation could still fail.
                 const uint32_t zero = 0;
                 auto &ctx = Context::get();
                 const auto &scratch = dummy_buffer();
                 std::lock_guard<std::recursive_mutex> g(ctx.mutex());
-                ctx.queue().WriteBuffer(scratch, 0, &zero, sizeof(zero));
-                ctx.queue().Submit(0, nullptr);
-                Stream::get().wait_submitted();
+                for (int i = 0; i < 2; ++i)
+                {
+                    ctx.queue().WriteBuffer(scratch, 0, &zero, sizeof(zero));
+                    ctx.queue().Submit(0, nullptr);
+                    Stream::get().wait_submitted();
+                }
                 ctx.device().Tick();
             }
 

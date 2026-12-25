@@ -530,11 +530,29 @@ namespace torch_webgpu::ops
         m.impl("_copy_from_and_resize", torch::CppFunction::makeFallthrough());
     }
 
+    // `param.data = tensor` between the CPU and webgpu, as between the CPU and
+    // CUDA (whose dense tensors TensorImpl lists; it doesn't know this backend).
+    bool has_compatible_shallow_copy_type(const at::Tensor &self, const at::Tensor &from)
+    {
+        auto dense = [](const at::Tensor &t)
+        {
+            const auto k = t.key_set();
+            return t.layout() == at::kStrided && k.has_any(c10::DispatchKeySet(c10::DispatchKey::Dense)) &&
+                   (t.is_cpu() || t.is_privateuseone()) && !k.has(c10::DispatchKey::Python);
+        };
+        return (dense(self) && dense(from)) || self.unsafeGetTensorImpl()->has_compatible_shallow_copy_type(from.key_set());
+    }
+    TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m)
+    {
+        m.impl("_has_compatible_shallow_copy_type", TORCH_FN(has_compatible_shallow_copy_type));
+    }
+
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
     {
         m.impl("empty.memory_format", TORCH_FN(empty_memory_format));
         m.impl("empty_strided", TORCH_FN(empty_strided));
         m.impl("_efficientzerotensor", TORCH_FN(efficient_zero_tensor));
+        m.impl("_has_compatible_shallow_copy_type", TORCH_FN(has_compatible_shallow_copy_type));
         m.impl("resize_", TORCH_FN(resize_));
         m.impl("set_.source_Storage", TORCH_FN(set_source_storage));
         m.impl("set_.source_Storage_storage_offset", TORCH_FN(set_storage));
