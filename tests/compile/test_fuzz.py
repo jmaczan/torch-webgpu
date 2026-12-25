@@ -6,6 +6,9 @@ These cover fusion combinations OpInfo samples never produce: several
 reductions feeding pointwise epilogues, strided / transposed / sliced reads,
 broadcasts of reduced values, mixed dtypes inside one kernel.
 
+program_fuzzer.py generates more varied ones (dynamic shapes, gradients,
+integer dtypes, indexing, in-place mutation, numbers computed from sizes).
+
 TORCH_WEBGPU_FUZZ_PROGRAMS sets the number of programs (default 60);
 TORCH_WEBGPU_FUZZ_SEED offsets the seeds. A failure prints the program.
 """
@@ -15,6 +18,8 @@ import random
 
 import pytest
 import torch
+
+import program_fuzzer
 
 N_PROGRAMS = int(os.environ.get("TORCH_WEBGPU_FUZZ_PROGRAMS", "60"))
 SEED0 = int(os.environ.get("TORCH_WEBGPU_FUZZ_SEED", "0"))
@@ -152,3 +157,13 @@ def test_random_program(seed):
     actual = torch.compile(p, dynamic=False)(*[x.to("webgpu") for x in xs])
     for a, e in zip(actual, expected):
         torch.testing.assert_close(a.cpu(), e, atol=2e-3, rtol=2e-3, equal_nan=True, msg=lambda m: f"{m}\n{p}")
+
+
+@pytest.mark.allow_fallback
+@pytest.mark.parametrize("seed", range(SEED0, SEED0 + N_PROGRAMS))
+def test_random_source_program(seed):
+    p = program_fuzzer.from_seed(seed)
+    message = program_fuzzer.check(p)
+    if message and program_fuzzer.check(p, device="cpu"):
+        pytest.skip("Inductor on the CPU differs from eager in the same way")
+    assert message is None, f"{message}\n{p}"

@@ -565,3 +565,23 @@ def test_conv_beside_linear_dynamic():
 
     x = torch.randn(1, 9)
     compare(f, x, dynamic=True)
+
+
+STORE_PAIR_CASES = {
+    "scaled": lambda a, b, m: (a.clone(), torch.where(m, b * 3, a)),
+    "negated": lambda a, b, m: (a.clone(), torch.where(m, -b, a)),
+    "sum": lambda a, b, m: (a.clone(), torch.where(m, b + 1, a)),
+    "other_side": lambda a, b, m: (a.clone(), torch.where(~m, a, b.exp())),
+    "row": lambda a, b, m: (a.clone(), a.select_scatter(a.select(0, 0) * 3, 0, -1)),
+    "alias": lambda a, b, m: (torch.cat([a, a]) + 0, a.select_scatter(a.select(0, 0) * 3, 0, -1)),
+    "computed": lambda a, b, m: (a + b, torch.where(a + b > 0, b * 3, a + b)),
+}
+
+
+@pytest.mark.parametrize("name", list(STORE_PAIR_CASES))
+def test_original_and_masked_update_stored_together(name):
+    """Storing a value next to a masked update of it (a driver bug wrote the
+    update to both)."""
+    a, b = torch.randn(9, 7), torch.randn(9, 7)
+    m = torch.arange(9)[:, None].expand(9, 7) // 3 == 2
+    compare(STORE_PAIR_CASES[name], a, b, m)

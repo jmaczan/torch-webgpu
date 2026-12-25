@@ -13,10 +13,10 @@ from .. import _C
 _MAX_GRID = 65535
 
 
-def _word_atomic_fns(name: str, var: str, dtype: torch.dtype, off: str, add: bool) -> str:
+def _word_atomic_fns(name: str, var: str, dtype: torch.dtype, off: str, add: bool, v: str = "v") -> str:
     """st_<name> (and atomic_add_<name>) for a 32-bit dtype in an atomic binding."""
     ty = "f32" if dtype == torch.float32 else "i32"
-    out = f"fn st_{name}(i: u32, v: {ty}) {{ atomicStore(&{var}[{off} + i], bitcast<u32>(v)); }}\n"
+    out = f"fn st_{name}(i: u32, v: {ty}) {{ atomicStore(&{var}[{off} + i], bitcast<u32>({v})); }}\n"
     if add:
         if ty == "f32":
             out += (
@@ -151,7 +151,12 @@ def buffer_declarations(buffers, mapping, error_flag: bool, nparams: int) -> str
         s.append(f"@group(0) @binding({nbind}) var<storage, read_write> err_flag: array<atomic<u32>>;")
         nbind += 1
     s.append(f"@group(0) @binding({nbind}) var<uniform> P: Params;")
+    # NVIDIA's compiler (615.78) can give two float stores the same register:
+    # after `t = select(a, b * c, m)`, storing a and t wrote t to both. Values
+    # it can't trace (opq) are safe.
+    several = sum(w and dtype == torch.float32 for _, dtype, w, _ in buffers) > 1
     for i, ((name, dtype, w, add), b) in enumerate(zip(buffers, mapping)):
+        v = "opq(v)" if several and dtype == torch.float32 else "v"
         var = f"bind{b}"
         off = f"P.offs[{i // 4}][{i % 4}]"
         ty = _CT.get(dtype, "i32")
@@ -161,10 +166,10 @@ def buffer_declarations(buffers, mapping, error_flag: bool, nparams: int) -> str
             if atomic[b] and dtype == torch.int64:
                 s.append(_i64_atomic_fns(name, var, off, add))
             elif atomic[b] and dtype.itemsize == 4:
-                s.append(_word_atomic_fns(name, var, dtype, off, add))
+                s.append(_word_atomic_fns(name, var, dtype, off, add, v))
             else:
                 s.append(_C._wgsl_store_fn(f"raw_st_{name}", var, dtype))
-                s.append(f"fn st_{name}(i: u32, v: {ty}) {{ raw_st_{name}({off} + i, v); }}")
+                s.append(f"fn st_{name}(i: u32, v: {ty}) {{ raw_st_{name}({off} + i, {v}); }}")
                 if add and dtype == torch.bool:
                     s.append(_bool_atomic_fns(name, var, off))
                 elif add and not dtype.is_floating_point:
