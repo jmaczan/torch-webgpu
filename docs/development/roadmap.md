@@ -34,8 +34,9 @@ Phases: (1) completeness and correctness, (2) per-op performance,
   eager and compiled. All of the ~320 that run on the CPU with a shrunken
   config match (Dec 2026). With `--testers` it uses the tiny configs of
   transformers' own tests instead: of 1563 model classes (501
-  architectures) all that can be compared match, eager; one class per
-  architecture is also checked compiled. Every `torch.nn` module is checked the same way.
+  architectures) all that can be compared match, eager. Compiled, one class per
+  architecture was checked: 472 match, 28 can't be compared, and Funnel
+  takes Inductor over 100 s to compile (on the CPU too). Every `torch.nn` module is checked the same way.
 - Recurrent cells (LSTM, GRU), CTC loss, gamma / Dirichlet / Poisson
   sampling and matrix_exp are native.
 - CI: `tests.yml` runs PyTorch 2.16 (Vulkan, OpenGL ES) and 2.15 (Vulkan) on
