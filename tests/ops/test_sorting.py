@@ -48,6 +48,52 @@ def test_sort_nan_and_inf(descending):
                 x.sort(dim=-1, descending=descending, stable=True))
 
 
+@pytest.mark.parametrize("n", [1024, 1025, 4097, 300000])
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_special_bits(n, descending):
+    """Keys that differ only in bits a float comparison ignores or flushes:
+    the order is exact and the values come back bit for bit."""
+    bits = torch.tensor([0, -2**31, 1, 2, -2**31 + 1, -2**31 + 5, 0x7F800000, 0x7FC00000, 0x7FC00001, -1,
+                         0x3F800000, 0x3F800001, 0x7F7FFFFF, -0x800001], dtype=torch.int32)
+    x = bits[torch.randint(0, len(bits), (2, n))].view(torch.float32)
+    v, i = x.to(D).sort(stable=True, descending=descending)
+    ev, ei = x.sort(stable=True, descending=descending)
+    assert torch.equal(i.cpu(), ei)
+    assert torch.equal(v.cpu().view(torch.int32), ev.view(torch.int32))
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_int64_words(descending):
+    """64-bit keys: both words, signs and the extreme values count."""
+    lim = torch.iinfo(torch.int64)
+    pool = torch.tensor([lim.min, lim.min + 1, -2**32, -2**32 - 1, -1, 0, 1, 2**31, 2**32 - 1, 2**32, lim.max - 1, lim.max])
+    x = pool[torch.randint(0, len(pool), (3, 5000))]
+    assert_same(x.to(D).sort(stable=True, descending=descending), x.sort(stable=True, descending=descending))
+
+
+def test_sort_out_variants():
+    x = torch.randn(4, 1500)
+    ev, ei = x.sort(stable=True)
+    a = x.to(D)
+    v, i = torch.empty(0, device=D), torch.empty(0, device=D, dtype=torch.int64)
+    torch.sort(a, stable=True, out=(v, i))
+    assert_same((v, i), (ev, ei))
+    torch.sort(a, stable=True, out=(a, i))  # sorted in place
+    assert_same((a, i), (ev, ei))
+    v = torch.empty(1500, 4, device=D).t()  # other memory order
+    torch.sort(x.to(D), stable=True, out=(v, i))
+    assert_same((v, i), (ev, ei))
+
+
+@pytest.mark.skipif(not torch.webgpu.profiler.is_supported(), reason="needs timestamp queries")
+def test_long_sort_dispatches():
+    """Several merge strides per dispatch (dependent dispatches dominate)."""
+    x = torch.randn(1, 151936, device=D)
+    with torch.webgpu.profiler.profile() as p:
+        x.sort()
+    assert len(p.records) <= 24
+
+
 def test_sort_noncontiguous_and_scalar():
     x = torch.randn(6, 10).t()
     assert_same(x.to(D).sort(dim=0, stable=True), x.sort(dim=0, stable=True))
