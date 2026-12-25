@@ -39,6 +39,7 @@ nav:
     - Quick Start: getting-started/quickstart.md
   - Guide:
     - Using device="webgpu": guide/device.md
+    - With accelerate, Trainer, PEFT...: guide/libraries.md
     - Using torch.compile: guide/compile.md
     - Supported Ops: guide/ops.md
   - Examples:

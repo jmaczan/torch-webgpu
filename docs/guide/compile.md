@@ -8,11 +8,12 @@ device that generates fused WGSL compute shaders:
 import torch
 import torch_webgpu  # registers the device and the compiler backend
 
-model = MyModel().to("webgpu")
+model = torch.nn.Sequential(torch.nn.Linear(512, 512), torch.nn.GELU(), torch.nn.LayerNorm(512)).to("webgpu")
+x = torch.randn(8, 512, device="webgpu")
 compiled = torch.compile(model)          # no backend argument needed
 
 with torch.no_grad():
-    out = compiled(torch.randn(8, 512, device="webgpu"))
+    out = compiled(x)
 ```
 
 Training works too: forward, backward and optimizer steps are compiled

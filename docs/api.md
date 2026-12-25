@@ -1,63 +1,19 @@
 # API Reference
 
-## torch_webgpu Module
+`import torch_webgpu` registers the `webgpu` device, the `torch.webgpu` module and the `torch.compile`
+backend. See [Using device="webgpu"](guide/device.md) for how they are used.
 
-### Importing
+## torch.webgpu
 
-```python
-import torch_webgpu
-```
+| Functions | Description |
+|-----------|-------------|
+| `is_available`, `device_count`, `current_device`, `get_device_name`, `get_device_properties` | The device |
+| `synchronize`, `Stream`, `Event` | Wait for the GPU |
+| `memory_allocated`, `max_memory_allocated`, `memory_reserved`, `max_memory_reserved`, `mem_get_info`, `memory_stats`, `empty_cache` | Memory |
+| `manual_seed`, `get_rng_state`, `set_rng_state` | Random numbers |
+| `profiler.profile` | GPU time of each kernel |
 
-Importing `torch_webgpu` registers the WebGPU backend with PyTorch. After importing, you can use `device="webgpu"`.
-
-## Compiler
-
-### webgpu_backend
-
-```python
-from torch_webgpu.compiler.webgpu_compiler import webgpu_backend
-```
-
-The `torch.compile` backend for WebGPU.
-
-**Usage:**
-
-```python
-compiled_fn = torch.compile(fn, backend=webgpu_backend)
-compiled_model = torch.compile(model, backend=webgpu_backend)
-```
-
-**Parameters for torch.compile:**
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `model` | callable | Function or nn.Module to compile |
-| `backend` | str or callable | Use `webgpu_backend` |
-| `dynamic` | bool | Enable dynamic shapes (default: False) |
-| `fullgraph` | bool | Require full graph capture (default: False) |
-| `disable` | bool | Disable compilation (default: False) |
-
-## Device Operations
-
-### Creating Tensors
-
-```python
-# Direct creation
-x = torch.tensor([1, 2, 3], device="webgpu")
-x = torch.randn(3, 4, device="webgpu")
-x = torch.zeros(10, device="webgpu")
-x = torch.ones(5, 5, device="webgpu")
-```
-
-### Moving Tensors
-
-```python
-# To WebGPU
-x_webgpu = x.to("webgpu")
-
-# To CPU
-x_cpu = x_webgpu.to("cpu")
-```
+The device-independent `torch.accelerator`, `torch.Event`, `torch.Generator` and `torch.amp` work with it too.
 
 ## Internal APIs
 
@@ -107,13 +63,4 @@ Registered operations accessible via `torch.ops.webgpu`:
 
 ## Environment Variables
 
-| Variable | Description |
-|----------|-------------|
-| `DAWN_PREFIX` | Path to Dawn installation (for building) |
-
-## Supported Devices
-
-| Device String | Description |
-|---------------|-------------|
-| `"webgpu"` | WebGPU device |
-| `"cpu"` | CPU device (standard PyTorch) |
+See the table in the [README](https://github.com/jmaczan/torch-webgpu#configuration).

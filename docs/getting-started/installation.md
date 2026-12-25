@@ -27,7 +27,7 @@ import torch
 # Create a tensor on WebGPU
 x = torch.tensor([1.0, 2.0, 3.0], device="webgpu")
 print(x)
-# tensor([1., 2., 3.], device='webgpu')
+# tensor([1., 2., 3.], device='webgpu:0')
 ```
 
 ## From Source

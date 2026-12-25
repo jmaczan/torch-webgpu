@@ -11,11 +11,8 @@
 
 ## Use
 
-In Python:
-
-`from torch_webgpu import webgpu_backend`
-
-And now you can use `@torch.compile(backend=webgpu_backend)`, `device="webgpu"`, `to="webgpu"` to run and compile PyTorch on a real WebGPU!
+`import torch_webgpu` registers a PyTorch device. Pass `device="webgpu"`, call `.to("webgpu")`, train, and
+use `torch.compile`, as on any other device.
 
 ## Installation
 
@@ -41,34 +38,21 @@ import torch_webgpu
 # Use WebGPU as a device
 x = torch.tensor([1.0, 2.0, 3.0], device="webgpu")
 y = x * 2
-print(y)  # tensor([2., 4., 6.], device='webgpu')
+print(y)  # tensor([2., 4., 6.], device='webgpu:0')
 ```
 
-## Example: Compile and run an LLM
+## Example: Run an LLM
 
 ```python
-from transformers import AutoModelForCausalLM, AutoTokenizer
 import torch
-from torch_webgpu.compiler.webgpu_compiler import webgpu_backend
+import torch_webgpu
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen2.5-0.5B-Instruct", torch_dtype=torch.float32
-)
-tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
-model.eval()
-
-compiled_model = torch.compile(model, backend=webgpu_backend)
-
-with torch.no_grad():
-    inputs = tokenizer("Hello, how are you?", return_tensors="pt")
-    input_ids = inputs["input_ids"]
-    generated_ids = input_ids.clone()
-    outputs = compiled_model(input_ids)
-    for _ in range(10):
-        outputs = compiled_model(generated_ids)
-        next_token = outputs.logits[0, -1].argmax().unsqueeze(0).unsqueeze(0)
-        generated_ids = torch.cat([generated_ids, next_token], dim=1)
-    print(tokenizer.decode(generated_ids[0], skip_special_tokens=True))
+name = "Qwen/Qwen2.5-0.5B-Instruct"
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32).to("webgpu")
+inputs = tokenizer("The universe is", return_tensors="pt").to("webgpu")
+print(tokenizer.decode(model.generate(**inputs, max_new_tokens=20)[0]))
 ```
 
 ## Get Started
