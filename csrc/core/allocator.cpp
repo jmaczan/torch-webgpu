@@ -149,7 +149,7 @@ namespace torch_webgpu::core
             Allocation *acquire(size_t size)
             {
                 const uint64_t max_buffer = Context::get().limits().maxBufferSize / 4 * 4;
-                TORCH_CHECK_WITH(OutOfMemoryError, size <= max_buffer, "torch_webgpu: a tensor of ", size,
+                TORCH_CHECK_WITH(OutOfMemoryError, size <= max_buffer, "torch_webgpu: webgpu out of memory. A tensor of ", size,
                                  " bytes exceeds this device's maximum buffer size (maxBufferSize = ", max_buffer,
                                  " bytes). Use a smaller tensor or dtype, or a device with larger limits.");
                 // Rounding up for reuse must not cross the device limit.
