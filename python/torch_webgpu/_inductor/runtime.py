@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from typing import Any
 
@@ -187,6 +188,30 @@ def f32_param(v: Any) -> tuple[int]:
         return (0x7F800000 if v > 0 else 0xFF800000,)
 
 
+# A function on one line, or up to the first closing brace in column 0.
+_FN = re.compile(r"^fn (\w+)\((?:[^\n]*\}$|.*?^\}$)", re.M | re.S)
+_WORD = re.compile(r"\w+")
+
+
+def strip_unused_functions(source: str) -> str:
+    """Kernels embed the whole math library; the shader compiler would parse
+    and check all of it."""
+    head, entry, body = source.partition("@compute")
+    fns = {m[1]: m for m in _FN.finditer(head)}
+    live: set[str] = set()
+    words = set(_WORD.findall(body))
+    while new := (words & fns.keys()) - live:
+        live |= new
+        words = {w for n in new for w in _WORD.findall(fns[n][0])}
+    out, pos = [], 0
+    for name, m in fns.items():
+        if name not in live:
+            out.append(head[pos:m.start()])
+            pos = m.end()
+    out.append(head[pos:])
+    return "".join(out) + entry + body
+
+
 class WGSLKernelRunner:
     """A compiled WGSL kernel. Called with (tensors, params, xnumel): tensors
     are bound in order, params are 32-bit integer uniforms, and xnumel
@@ -213,7 +238,7 @@ class WGSLKernelRunner:
         kid = self.variants.get(mapping)
         if kid is None:
             decls = buffer_declarations(self.buffers, mapping, self.error_flag, self.nparams)
-            kid = _C._wgsl_compile(self.source.replace("//@BUFFERS@", decls), self.name)
+            kid = _C._wgsl_compile(strip_unused_functions(self.source.replace("//@BUFFERS@", decls)), self.name)
             self.variants[mapping] = kid
         return kid
 
