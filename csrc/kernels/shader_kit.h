@@ -14,7 +14,7 @@ namespace torch_webgpu::kernels
     {
         at::Tensor t;
         const char *name;
-        const char *type; // f32, i32, u32
+        const char *type; // f32, i32, u32, or vec4<f32> (see run_shader)
         bool written;
     };
 
@@ -23,6 +23,9 @@ namespace torch_webgpu::kernels
     // Operands have 1 to 3 dimensions [b, i, j] with any strides and may
     // share buffers. args are P.x0, P.x1, ...; P.row is the grid's row stride
     // (invocations per y for grid_1d, workgroups per y for per_workgroup).
+    // A vec4<f32> operand has a contiguous last dimension of 4, addressed as
+    // one element ([b, i, j] are the dimensions before it); it can't share
+    // its buffer with other operands.
     // The pipeline is cached by label, variant and binding layout: anything
     // else that changes the body must be part of `variant`.
     void run_shader(const char *label, const std::vector<Operand> &ops, const std::vector<int64_t> &args, const core::Grid &grid,
