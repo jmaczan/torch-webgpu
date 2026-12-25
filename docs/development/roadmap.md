@@ -34,8 +34,8 @@ Phases: (1) completeness and correctness, (2) per-op performance,
   failed once, its output is now annotated.
 - Fused optimizers and GradScaler; Bessel, Airy, orthogonal polynomial and
   incomplete gamma functions; complex64 math and matrix products; FFTs of
-  any length (`csrc/kernels/fft.cpp`); Cholesky, LU, triangular solves,
-  solve / inv / det (`csrc/kernels/factor.cpp`, float32).
+  any length (`csrc/kernels/fft.cpp`); Cholesky, LU, QR, triangular
+  solves, solve / inv / det (`csrc/kernels/factor.cpp`, float32).
 - Sampling: vocabulary-size softmax, cumsum and top-k no longer run as one
   workgroup per row (softmax 265 -> 40 us, cumsum 345 -> 22 us, top-50
   268 -> 144 us over 152k); sampled generate is now bound by Hugging Face's
@@ -68,8 +68,9 @@ Phases: (1) completeness and correctness, (2) per-op performance,
    (bf16 Qwen2.5-0.5B: ~1.7 ms pipelined per step vs ~0.6 ms to stream the
    weights). Submits go out early when the GPU is idle
    (`TORCH_WEBGPU_MIN_BATCH`), which cut synced-step latency ~10%.
-5. **Eager completeness gaps** (currently CPU fallback): QR, eigh, SVD, eig,
-   lstsq, LDL, matrix_exp; complex linalg, cumsum / cumprod and
+5. **Eager completeness gaps** (currently CPU fallback): eigh, SVD (one-
+   sided Jacobi with a dispatch per round was tried: 3-10x slower than via
+   the CPU for single matrices), eig, lstsq, LDL, matrix_exp; complex linalg, cumsum / cumprod and
    scatter; ctc_loss, segment_reduce, gamma / poisson / binomial sampling,
    quantization, sparse. `python scripts/op_coverage.py --missing` lists all.
    LU speed: a single 1024 x 1024 LU took ~20 ms against ~5 ms through the

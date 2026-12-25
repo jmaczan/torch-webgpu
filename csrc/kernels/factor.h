@@ -26,4 +26,13 @@ namespace torch_webgpu::kernels
     // x <- t^-1 x for triangular t; only its triangle is read (and not the
     // diagonal if unit).
     void solve_triangular_inplace(const at::Tensor &t, const at::Tensor &x, bool lower, bool unit);
+
+    // Householder QR: R above the diagonal, reflectors below, tau [B, min(m, n)]
+    // (LAPACK geqrf convention). m must not exceed max_qr_rows().
+    int64_t max_qr_rows();
+    void qr_inplace(const at::Tensor &a, const at::Tensor &tau);
+
+    // c <- Q c (or Q^T c) for the tau.size(1) reflectors in a's columns.
+    // c_is_identity: c holds an identity (Q c only), whose zeros are skipped.
+    void apply_reflectors(const at::Tensor &a, const at::Tensor &tau, const at::Tensor &c, bool transpose, bool c_is_identity = false);
 }

@@ -1,5 +1,5 @@
 // Cholesky, LU, triangular solves, and what follows from them (solve, inv,
-// det, slogdet, lu_solve, cholesky_solve, ...) for float32.
+// det, slogdet, lu_solve, cholesky_solve, ...), and QR, for float32.
 
 #include <ATen/ATen.h>
 #include <ATen/ExpandUtils.h>
@@ -8,6 +8,7 @@
 #include <ATen/ops/_linalg_det_meta.h>
 #include <ATen/ops/_linalg_slogdet_meta.h>
 #include <ATen/ops/_linalg_solve_ex_meta.h>
+#include <ATen/ops/linalg_qr_meta.h>
 #include <ATen/ops/linalg_cholesky_ex_meta.h>
 #include <ATen/ops/linalg_inv_ex_meta.h>
 #include <ATen/ops/linalg_lu_factor_ex_meta.h>
@@ -497,6 +498,137 @@ namespace torch_webgpu::ops
             op.finish();
             return {sign, logabs, lu, pivots};
         }
+
+        // ------------------------------------------------------------- qr
+        bool qr_ok(const Tensor &a) { return ok({a}) && a.dim() >= 2 && std::max(a.size(-1), a.size(-2)) <= kernels::max_qr_rows(); }
+
+        // Largest magnitude of each matrix ([B, 1, 1], 1 for zero matrices):
+        // the kernels square entries, so they run on scaled matrices.
+        Tensor scale_of(const Tensor &w)
+        {
+            Tensor s = w.abs().amax({1, 2}, /*keepdim=*/true);
+            return s.masked_fill(s.eq(0), 1.0);
+        }
+
+        struct Qr
+        {
+            Tensor a, tau; // [B, m, n], [B, k]
+        };
+        Qr qr_factor(const Tensor &a)
+        {
+            Qr f{work(a), {}};
+            f.tau = at::empty({f.a.size(0), std::min(f.a.size(1), f.a.size(2))}, f.a.options());
+            Tensor s = scale_of(f.a);
+            f.a.div_(s);
+            kernels::qr_inplace(f.a, f.tau);
+            // Scale R back; the reflectors below the diagonal stay.
+            f.a.copy_(f.a.triu() * s + f.a.tril(-1));
+            return f;
+        }
+
+        // Batch of m x n identities.
+        Tensor identity(int64_t b, int64_t m, int64_t n, const Tensor &like)
+        {
+            Tensor i = at::zeros({b, m, n}, like.options().memory_format(at::MemoryFormat::Contiguous));
+            i.diagonal(0, 1, 2).fill_(1);
+            return i;
+        }
+
+        // The first `cols` columns of Q.
+        Tensor form_q(const Qr &f, int64_t cols)
+        {
+            Tensor q = identity(f.a.size(0), f.a.size(1), cols, f.a);
+            kernels::apply_reflectors(f.a, f.tau, q, false, /*c_is_identity=*/true);
+            return q;
+        }
+
+        std::tuple<Tensor, Tensor> geqrf_fn(const Tensor &a)
+        {
+            if (!qr_ok(a))
+                return WEBGPU_FALLBACK0(geqrf)(a);
+            Qr f = qr_factor(a);
+            Tensor out = column_major(a.sizes(), a);
+            put(out, f.a);
+            auto ts = a.sizes().slice(0, a.dim() - 2).vec();
+            ts.push_back(f.tau.size(1));
+            return {out, f.tau.reshape(ts)};
+        }
+        std::tuple<Tensor &, Tensor &> geqrf_out_fn(const Tensor &a, Tensor &out, Tensor &tau)
+        {
+            auto [q, t] = geqrf_fn(a);
+            at::native::resize_output(out, q.sizes());
+            at::native::resize_output(tau, t.sizes());
+            out.copy_(q);
+            tau.copy_(t);
+            return {out, tau};
+        }
+
+        Tensor householder_product_fn(const Tensor &a, const Tensor &tau)
+        {
+            if (!qr_ok(a) || !ok({tau}) || a.size(-2) < a.size(-1) || tau.dim() != a.dim() - 1 || tau.size(-1) > a.size(-1) ||
+                !tau.sizes().slice(0, tau.dim() - 1).equals(a.sizes().slice(0, a.dim() - 2)))
+                return WEBGPU_FALLBACK0(linalg_householder_product)(a, tau);
+            Qr f{flat(a), tau.reshape({batches(a.sizes()), tau.size(-1)})};
+            Tensor out = column_major(a.sizes(), a);
+            put(out, form_q(f, a.size(-1)));
+            return out;
+        }
+        Tensor &householder_product_out_fn(const Tensor &a, const Tensor &tau, Tensor &out)
+        {
+            Tensor r = householder_product_fn(a, tau);
+            at::native::resize_output(out, r.sizes());
+            out.copy_(r);
+            return out;
+        }
+
+        Tensor ormqr_fn(const Tensor &a, const Tensor &tau, const Tensor &c, bool left, bool transpose)
+        {
+            const bool shapes_ok = a.dim() >= 2 && c.dim() == a.dim() && tau.dim() == a.dim() - 1 && tau.size(-1) <= a.size(-1) &&
+                                   c.size(left ? -2 : -1) == a.size(-2) && tau.size(-1) <= a.size(-2) &&
+                                   batches(a.sizes()) == batches(c.sizes()) && batches(tau.sizes(), 1) == batches(a.sizes());
+            if (!qr_ok(a) || !ok({tau, c}) || !shapes_ok)
+                return WEBGPU_FALLBACK0(ormqr)(a, tau, c, left, transpose);
+            // C op(Q) = (op(Q)^T C^T)^T
+            Tensor x = work(left ? c : c.mT());
+            kernels::apply_reflectors(flat(a), tau.reshape({x.size(0), tau.size(-1)}), x, left ? transpose : !transpose);
+            Tensor out = column_major(c.sizes(), c);
+            put(out, left ? x : x.transpose(1, 2));
+            return out;
+        }
+        Tensor &ormqr_out_fn(const Tensor &a, const Tensor &tau, const Tensor &c, bool left, bool transpose, Tensor &out)
+        {
+            Tensor r = ormqr_fn(a, tau, c, left, transpose);
+            at::native::resize_output(out, r.sizes());
+            out.copy_(r);
+            return out;
+        }
+
+        void qr_impl(const Tensor &a, const Tensor &q, const Tensor &r)
+        {
+            Qr f = qr_factor(a);
+            put(r, f.a.narrow(1, 0, std::min(r.size(-2), f.a.size(1))).triu());
+            if (q.dim() >= 2) // (not mode "r")
+                put(q, form_q(f, q.size(-1)));
+        }
+        std::tuple<Tensor, Tensor> qr_fn(const Tensor &a, c10::string_view mode)
+        {
+            if (!qr_ok(a))
+                return WEBGPU_FALLBACK0(linalg_qr)(a, mode);
+            Functional<at::meta::structured_linalg_qr, 2> op;
+            op.meta(a, mode);
+            qr_impl(a, op.outputs_[0], op.outputs_[1]);
+            return {op.outputs_[0], op.outputs_[1]};
+        }
+        std::tuple<Tensor &, Tensor &> qr_out_fn(const Tensor &a, c10::string_view mode, Tensor &q, Tensor &r)
+        {
+            if (!qr_ok(a))
+                return WEBGPU_FALLBACK(linalg_qr, out)(a, mode, q, r);
+            Out<at::meta::structured_linalg_qr, 2> op(q, r);
+            op.meta(a, mode);
+            qr_impl(a, op.maybe_get_output(0), op.maybe_get_output(1));
+            op.finish();
+            return {q, r};
+        }
     }
 
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
@@ -526,5 +658,13 @@ namespace torch_webgpu::ops
         m.impl("_linalg_det.result", TORCH_FN(det_out_fn));
         m.impl("_linalg_slogdet", TORCH_FN(slogdet_fn));
         m.impl("_linalg_slogdet.sign", TORCH_FN(slogdet_out_fn));
+        m.impl("geqrf", TORCH_FN(geqrf_fn));
+        m.impl("geqrf.a", TORCH_FN(geqrf_out_fn));
+        m.impl("linalg_householder_product", TORCH_FN(householder_product_fn));
+        m.impl("linalg_householder_product.out", TORCH_FN(householder_product_out_fn));
+        m.impl("ormqr", TORCH_FN(ormqr_fn));
+        m.impl("ormqr.out", TORCH_FN(ormqr_out_fn));
+        m.impl("linalg_qr", TORCH_FN(qr_fn));
+        m.impl("linalg_qr.out", TORCH_FN(qr_out_fn));
     }
 }

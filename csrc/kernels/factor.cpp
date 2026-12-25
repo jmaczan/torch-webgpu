@@ -427,4 +427,182 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         invert_blocks(lower ? t : t.transpose(1, 2), inv, 0, num_blocks(n), unit);
         trsm(t, inv, x, 0, n, lower);
     }
+
+    // ------------------------------------------------------------------ QR
+    namespace
+    {
+        constexpr int64_t QB = 16; // columns per QR panel
+        constexpr int64_t kQrWorkgroup = 128, kMaxQrHeld = 112;
+
+        // Reflectors of the panel w[:, k:, k:k+s]. As in the LU panel, every
+        // invocation keeps its rows in private memory. One reduction per
+        // column gives d = x^T [panel] for the part x of the column below the
+        // diagonal: its norm and all products with the reflector.
+        void geqrf_panel(const Tensor &w, int64_t k, int64_t s, const Tensor &tau)
+        {
+            const int64_t rows = w.size(1) - k;
+            int64_t wg = 16;
+            while (wg < kQrWorkgroup && wg < rows)
+                wg *= 2;
+            int64_t held = 1;
+            while (held * wg < rows)
+                held = held < 16 ? held * 2 : held + 16;
+            TORCH_CHECK(held <= kMaxQrHeld, "torch_webgpu: matrix is too large for QR");
+            run("qr_panel", {{w, "w", "f32", true}, {tau, "tau", "f32", true}}, {w.size(0), k, s, rows}, per_workgroup(w.size(0)),
+                "const WG = " + std::to_string(wg) + "u;\nconst HELD = " + std::to_string(held) + "u;\n" + R"(
+const QB = 16u;
+const V = 4u;
+var<workgroup> sums: array<vec4<f32>, WG * V>;
+var<workgroup> dd: array<vec4<f32>, V>;
+var<workgroup> pr: array<vec4<f32>, V>;
+var<private> a: array<vec4<f32>, V * HELD>;
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let b = wid.x + wid.y * P.row;
+    if (b >= P.x0) { return; }
+    let k0 = P.x1;
+    let s = P.x2;
+    let rows = P.x3;
+    for (var h = 0u; h < HELD; h++) {
+        let i = lid + h * WG;
+        if (i < rows) { for (var c = 0u; c < s; c++) { a[h * V + c / 4u][c % 4u] = w_ld(b, k0 + i, k0 + c); } }
+    }
+    for (var j = 0u; j < min(s, rows); j++) {
+        var d: array<vec4<f32>, V>;
+        // Explicitly: the NVIDIA driver kept the previous iteration's values.
+        for (var c = 0u; c < V; c++) { d[c] = vec4<f32>(0.0); }
+        for (var h = 0u; h < HELD; h++) {
+            let i = lid + h * WG;
+            if (i > j && i < rows) {
+                let x = a[h * V + j / 4u][j % 4u];
+                for (var c = 0u; c < V; c++) { d[c] += x * a[h * V + c]; }
+            }
+        }
+        for (var c = 0u; c < V; c++) { sums[lid * V + c] = d[c]; }
+        if (j % WG == lid) { for (var c = 0u; c < V; c++) { pr[c] = a[j / WG * V + c]; } }
+        workgroupBarrier();
+        // Groups of 4 invocations, one per vec4, then the groups.
+        let g = lid / 4u * 4u;
+        let q = lid % 4u;
+        let part = sums[g * V + q] + sums[(g + 1u) * V + q] + sums[(g + 2u) * V + q] + sums[(g + 3u) * V + q];
+        workgroupBarrier();
+        sums[g * V + q] = part;
+        workgroupBarrier();
+        if (lid < V) {
+            var t = vec4<f32>(0.0);
+            for (var i = 0u; i < WG; i += 4u) { t += sums[i * V + lid]; }
+            dd[lid] = t;
+        }
+        workgroupBarrier();
+        let alpha = pr[j / 4u][j % 4u];
+        let xx = dd[j / 4u][j % 4u];
+        var beta = alpha;
+        var t = 0.0;
+        var inv = 0.0;
+        if (xx > 0.0) {
+            beta = sqrt(alpha * alpha + xx);
+            if (alpha > 0.0) { beta = -beta; }
+            t = (beta - alpha) / beta;
+            inv = 1.0 / (alpha - beta);
+        }
+        var u: array<vec4<f32>, V>; // tau * v^T [columns right of j]
+        for (var c = j / 4u; c < V; c++) {
+            u[c] = select(vec4<f32>(0.0), t * (pr[c] + inv * dd[c]), vec4<u32>(c * 4u) + vec4<u32>(0u, 1u, 2u, 3u) > vec4<u32>(j));
+        }
+        for (var h = 0u; h < HELD; h++) {
+            let i = lid + h * WG;
+            if (i > j && i < rows) {
+                let v = a[h * V + j / 4u][j % 4u] * inv;
+                for (var c = j / 4u; c < V; c++) { a[h * V + c] -= v * u[c]; }
+                a[h * V + j / 4u][j % 4u] = v;
+            } else if (i == j) {
+                for (var c = j / 4u; c < V; c++) { a[h * V + c] -= u[c]; }
+                a[h * V + j / 4u][j % 4u] = beta;
+            }
+        }
+        if (lid == 0u) { tau_st(b, k0 + j, 0u, t); }
+        workgroupBarrier();
+    }
+    for (var h = 0u; h < HELD; h++) {
+        let i = lid + h * WG;
+        if (i < rows) { for (var c = 0u; c < s; c++) { w_st(b, k0 + i, k0 + c, a[h * V + c / 4u][c % 4u]); } }
+    }
+}
+)",
+                std::to_string(wg) + "x" + std::to_string(held));
+        }
+
+        // The unit lower trapezoidal reflectors [k, k+s) and the triangular
+        // factor t of their product I - v t v^T.
+        struct Reflectors
+        {
+            Tensor v, t;
+        };
+        Reflectors block_reflector(const Tensor &a, const Tensor &tau, int64_t k, int64_t s)
+        {
+            Reflectors r;
+            r.v = sub(a, k, a.size(1), k, k + s).tril(-1);
+            r.v.diagonal(0, 1, 2).fill_(1);
+            r.t = product(r.v.transpose(1, 2), r.v);
+            run("qr_block_factor", {{r.t, "g", "f32", true}, {tau, "tau", "f32", false}}, {a.size(0), k, s}, per_workgroup(a.size(0)), R"(
+var<workgroup> t: array<f32, 256>;
+var<workgroup> g: array<f32, 256>;
+@compute @workgroup_size(16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) r: u32) {
+    let b = wid.x + wid.y * P.row;
+    if (b >= P.x0) { return; }
+    let s = P.x2;
+    if (r < s) { for (var c = 0u; c < s; c++) { g[r * 16u + c] = g_ld(b, r, c); } }
+    workgroupBarrier();
+    // Rows are independent given the earlier columns of the same row.
+    if (r < s) {
+        for (var j = r; j < s; j++) {
+            let tj = tau_ld(b, P.x1 + j, 0u);
+            var x = tj;
+            if (j > r) {
+                x = 0.0;
+                for (var c = r; c < j; c++) { x -= t[r * 16u + c] * g[c * 16u + j]; }
+                x *= tj;
+            }
+            t[r * 16u + j] = x;
+        }
+        for (var c = 0u; c < s; c++) { g_st(b, r, c, t[r * 16u + c]); }
+    }
+}
+)");
+            return r;
+        }
+
+        void apply_block(const Reflectors &r, const Tensor &c, bool transpose)
+        {
+            Tensor w = product(r.v.transpose(1, 2), c);
+            c.sub_(product(r.v, product(transpose ? r.t.transpose(1, 2) : r.t, w)));
+        }
+    }
+
+    int64_t max_qr_rows() { return kQrWorkgroup * kMaxQrHeld; }
+
+    void qr_inplace(const Tensor &a, const Tensor &tau)
+    {
+        const int64_t m = a.size(1), n = a.size(2), k = std::min(m, n);
+        for (int64_t j = 0; j < k; j += QB)
+        {
+            const int64_t s = std::min(QB, k - j);
+            geqrf_panel(a, j, s, tau);
+            if (j + s < n)
+                apply_block(block_reflector(a, tau, j, s), sub(a, j, m, j + s, n), /*transpose=*/true);
+        }
+    }
+
+    void apply_reflectors(const Tensor &a, const Tensor &tau, const Tensor &c, bool transpose, bool c_is_identity)
+    {
+        const int64_t m = a.size(1), k = tau.size(1), blocks = (k + QB - 1) / QB;
+        for (int64_t i = 0; i < blocks; ++i)
+        {
+            const int64_t j = (transpose ? i : blocks - 1 - i) * QB;
+            const int64_t first = c_is_identity ? std::min(j, c.size(2)) : 0;
+            if (first < c.size(2))
+                apply_block(block_reflector(a, tau, j, std::min(QB, k - j)), sub(c, j, m, first, c.size(2)), transpose);
+        }
+    }
 }
