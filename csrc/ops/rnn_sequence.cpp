@@ -20,6 +20,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/autocast_mode.h>
+#include <ATen/FuncTorchTLS.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/ops/gru_native.h>
 #include <ATen/ops/lstm_native.h>
@@ -656,11 +657,30 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             bool train, bidirectional, batch_first;
         };
 
+        // Inside a torch.func transform, which C++ autograd functions don't
+        // support. (The thread's functorch state outlives the transform, so
+        // its presence says nothing.)
+        bool in_functorch()
+        {
+            const auto &tls = at::functorch::functorchTLSAccessor();
+            if (!tls)
+                return false;
+            try
+            {
+                tls->checkSupportsCppAutogradFunction();
+                return false;
+            }
+            catch (const c10::Error &)
+            {
+                return true;
+            }
+        }
+
         // Whether the layer kernels cover these arguments; everything else
         // (including invalid ones) is left to the composite implementation.
         bool covered(const Args &a, int64_t mode)
         {
-            if (forced_path() == Path::Composite || at::functorch::functorchTLSAccessor())
+            if (forced_path() == Path::Composite || in_functorch())
                 return false;
             std::vector<Tensor> ts = {a.input, a.h};
             if (mode == kLSTM)
