@@ -381,6 +381,8 @@ jobs:
           DAWN_PREFIX: ${{ github.workspace }}/dawn-install
         run: |
           set -o pipefail
+          # Git Bash puts its own link.exe (coreutils) before MSVC's.
+          export PATH="$(dirname "$(command -v cl)"):$PATH"
           pip wheel -v . --no-deps --no-build-isolation -w dist/ 2>&1 | tee build.log || {
             # Annotations are readable without access to the job log.
             grep -E "error[: ]|fatal" build.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
@@ -417,6 +419,8 @@ jobs:
   test-wheels:
     name: Test wheels (${{ matrix.os }}, ${{ matrix.python }})
     needs: [build-wheels-linux, build-wheels-macos, build-wheels-windows]
+    # One platform's build failing must not hide the others' results.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
