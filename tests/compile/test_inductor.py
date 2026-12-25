@@ -425,3 +425,163 @@ def test_device_assert_raises():
         f(torch.tensor([0, 5], device=D))
         torch.webgpu.synchronize()
     assert torch.equal((torch.ones(2, device=D) * 3).cpu(), torch.full((2,), 3.0))
+
+
+NARROW_INT_CASES = {
+    "add": lambda a: (a + 100).long(),
+    "mul": lambda a: (a * 50) // 3,
+    "neg": lambda a: (-a).long(),
+    "not": lambda a: (~a).long(),
+    "sub": lambda a: (a - 120) > 0,
+    "shift": lambda a: (a << 5).long(),
+    "square": lambda a: (a * a).float(),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+@pytest.mark.parametrize("name", list(NARROW_INT_CASES))
+def test_narrow_ints_wrap_inside_kernel(name, dtype):
+    """Narrow integers live in i32 registers: results read by the same kernel
+    must have wrapped like stored ones."""
+    a = torch.tensor([0, 1, 5, 40, 100, 127, -1, -128, 300, -32768, 32767]).to(dtype)
+    compare(NARROW_INT_CASES[name], a, tol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+def test_atomic_accumulate_narrow_ints(dtype):
+    idx = torch.randint(0, 5, (900,))
+    vals = torch.randint(0, 100, (900,)).to(dtype)
+    compare(lambda z, i, v: z.index_put((i,), v, accumulate=True), torch.ones(7, dtype=dtype), idx, vals, tol=0)
+
+
+SIZE_VALUE_CASES = {
+    "times_numel": lambda a, n: a + a.numel() * 1000000007,
+    "square": lambda a, n: a + (n % 100003) * (n % 100003),
+    "scale": lambda a, n: a * n,
+    "compare": lambda a, n: a < n,
+    "floordiv": lambda a, n: a + n // -3,
+    "full": lambda a, n: torch.full_like(a, n),
+    "arange": lambda a, n: torch.arange(n, n + 5, device=a.device),
+    "arange_step": lambda a, n: torch.arange(5, device=a.device) * n,
+    "to_float": lambda a, n: a.float() * (n * 1000003),
+    "root": lambda a, n: a * (a.shape[0] ** -0.5 + n),
+}
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("name", list(SIZE_VALUE_CASES))
+def test_values_from_sizes_exact(name, dynamic):
+    """Python numbers (arguments, sizes) that become tensor values don't go
+    through 32-bit index arithmetic."""
+    fn = SIZE_VALUE_CASES[name]
+    cf = torch.compile(fn, dynamic=dynamic)
+    for rows, n in ((5, 3), (6, 70000), (7, 5_000_000_000), (8, -7)):
+        a = torch.arange(rows * 4).reshape(rows, 4)
+        out, ref = cf(a.to(D), n).cpu(), fn(a, n)
+        assert out.dtype == ref.dtype
+        torch.testing.assert_close(out, ref, atol=0, rtol=1e-6 if ref.is_floating_point() else 0)
+
+
+def test_loosely_bounded_symbolic_sizes():
+    """Sizes like Min(7, s0) have no usable upper bound at compile time."""
+    f = lambda a, i: a.index_select(0, (i.abs() % a.shape[0]).flatten()[:7])  # noqa: E731
+    cf = torch.compile(f, dynamic=True)
+    for n in (16, 5, 33):
+        a, i = torch.randn(n, n), torch.randint(-9, 9, (n, 2))
+        assert torch.equal(cf(a.to(D), i.to(D)).cpu(), f(a, i))
+
+
+def test_cat_of_narrowed_cat():
+    """A concatenation branch never taken indexes with a negative constant."""
+    compare(lambda x: (x.to(torch.bfloat16), torch.cat([torch.cat([x * 2, x + 1], -1).narrow(-1, 0, 1), x], -1)),
+            torch.randn(64), tol=1e-2)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_dynamic_attention_compiles_once(masked):
+    """Choosing the attention kernel must not pin the sequence length."""
+
+    def f(a):
+        mask = torch.ones(a.shape[2], a.shape[2], dtype=torch.bool, device=a.device).tril() if masked else None
+        return F.scaled_dot_product_attention(a, a, a, attn_mask=mask, is_causal=not masked)
+
+    counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+    cf = torch.compile(f, backend=counter, dynamic=True)
+    for length in (9, 3, 17, 40, 2):
+        a = torch.randn(2, 4, length, 32)
+        torch.testing.assert_close(cf(a.to(D)).cpu(), f(a), atol=1e-4, rtol=1e-4)
+    assert counter.frame_count == 1
+
+
+def test_control_flow():
+    """Branches and loop bodies are compiled as subgraphs."""
+
+    def branch(a):
+        return torch.cond(a.sum() > 0, lambda t: t.softmax(0) * 2, lambda t: t - 1, (a,))
+
+    def loop(a):
+        i = torch.zeros((), dtype=torch.long, device=a.device)
+        return torch.while_loop(lambda i, t: i < 5, lambda i, t: (i + 1, t * 1.5 + i), (i, a))[1]
+
+    a = torch.randn(6, 4)
+    compare(branch, a.abs())
+    compare(branch, -a.abs())
+    compare(loop, a)
+
+
+def test_ahead_of_time_compilation_error(tmp_path):
+    """AOTInductor needs C++ launches; the error says what works instead."""
+    m = nn.Linear(4, 4).to(D)
+    x = torch.randn(2, 4, device=D)
+    ep = torch.export.export(m, (x,))
+    with pytest.raises(Exception, match="ahead of time.*torch.compile"):
+        torch._inductor.aoti_compile_and_package(ep, package_path=str(tmp_path / "m.pt2"))
+    torch.testing.assert_close(torch.compile(ep.module())(x), m(x))
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_accumulate_after_reduction(dynamic):
+    """A scatter fused behind a reduction over its own range adds once per
+    element, also when nothing in it depends on the position."""
+
+    def f(x, y):
+        x.copy_(y)
+        i = ((x - x.argmin(0, keepdim=True)) * 3).long().flatten().abs() % x.shape[0]
+        z = x.clone()
+        z.index_put_((i,), z[0].clone(), accumulate=True)
+        return z
+
+    x, y = torch.randn(8, 1), torch.tensor([1.03])
+    out = torch.compile(f, dynamic=dynamic)(x.to(D), y.to(D))
+    torch.testing.assert_close(out.cpu(), f(x, y))
+
+
+def test_conv_beside_linear_dynamic():
+    """The linear fusion passes skip products with symbolic sizes."""
+
+    def f(x):
+        y = F.conv1d(x.reshape(1, 1, -1), torch.ones(1, 1, 3, device=x.device), padding=1)
+        return y @ x.expand(x.shape[1], -1).mT
+
+    x = torch.randn(1, 9)
+    compare(f, x, dynamic=True)
+
+
+STORE_PAIR_CASES = {
+    "scaled": lambda a, b, m: (a.clone(), torch.where(m, b * 3, a)),
+    "negated": lambda a, b, m: (a.clone(), torch.where(m, -b, a)),
+    "sum": lambda a, b, m: (a.clone(), torch.where(m, b + 1, a)),
+    "other_side": lambda a, b, m: (a.clone(), torch.where(~m, a, b.exp())),
+    "row": lambda a, b, m: (a.clone(), a.select_scatter(a.select(0, 0) * 3, 0, -1)),
+    "alias": lambda a, b, m: (torch.cat([a, a]) + 0, a.select_scatter(a.select(0, 0) * 3, 0, -1)),
+    "computed": lambda a, b, m: (a + b, torch.where(a + b > 0, b * 3, a + b)),
+}
+
+
+@pytest.mark.parametrize("name", list(STORE_PAIR_CASES))
+def test_original_and_masked_update_stored_together(name):
+    """Storing a value next to a masked update of it (a driver bug wrote the
+    update to both)."""
+    a, b = torch.randn(9, 7), torch.randn(9, 7)
+    m = torch.arange(9)[:, None].expand(9, 7) // 3 == 2
+    compare(STORE_PAIR_CASES[name], a, b, m)

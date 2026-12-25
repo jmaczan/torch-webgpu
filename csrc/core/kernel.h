@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,27 @@ namespace torch_webgpu::core
 
     // Same, with the source as key.
     const Pipeline &get_pipeline(const std::string &source, const char *label = "torch_webgpu kernel");
+
+    // A pipeline built on Dawn's worker threads: started when a compiled graph
+    // is loaded, waited for at the kernel's first launch. Compilation errors
+    // are raised there.
+    class PendingPipeline
+    {
+    public:
+        PendingPipeline(std::string source, std::string label);
+        const Pipeline &get() { return ready_ ? *ready_ : finish(); }
+
+    private:
+        const Pipeline &finish();
+        struct Result
+        {
+            wgpu::ComputePipeline pipeline;
+        };
+        std::string source_, label_;
+        wgpu::Future future_{};
+        std::shared_ptr<Result> result_;
+        const Pipeline *ready_ = nullptr;
+    };
 
     size_t pipeline_cache_size();
 

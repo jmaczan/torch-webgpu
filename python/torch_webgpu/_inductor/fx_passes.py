@@ -75,7 +75,7 @@ def _linear_parts(node: torch.fx.Node):
     xv, wv = _val(x), _val(w)
     if not (_is_webgpu_float(xv) and _is_webgpu_float(wv)) or xv.dim() != 2 or wv.dim() != 2:
         return None
-    if not isinstance(xv.shape[0], int) or xv.shape[0] > MAX_ROWS or not isinstance(wv.shape[0], int):
+    if not all(isinstance(n, int) for n in (*xv.shape, *wv.shape)) or xv.shape[0] > MAX_ROWS:
         return None
     if xv.shape[1] != wv.shape[1] or not wv.is_contiguous() or wv.dtype != xv.dtype:
         return None

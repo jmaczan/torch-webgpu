@@ -25,7 +25,7 @@ def register() -> None:
         register_backend_for_device,
         register_device_op_overrides,
     )
-    from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+    from torch._inductor.codegen.wrapper import PythonWrapperCodegen, SubgraphPythonWrapperCodegen
 
     from .wgsl import WGSLScheduling
 
@@ -87,15 +87,7 @@ def register() -> None:
         def synchronize(self) -> str:
             return "torch.webgpu.synchronize()"
 
-    class WebGPUWrapperCodegen(PythonWrapperCodegen):
-        @staticmethod
-        def create(is_subgraph: bool, subgraph_name: Any, parent_wrapper: Any, partition_signatures: Any = None):
-            if is_subgraph:
-                from torch._inductor.codegen.wrapper import SubgraphPythonWrapperCodegen
-
-                return SubgraphPythonWrapperCodegen(subgraph_name, parent_wrapper, partition_signatures)
-            return WebGPUWrapperCodegen()
-
+    class WebGPUKernelCalls:
         def _generate_kernel_call_helper(self, kernel_name: str, call_args: Any, *, device: Any = None,
                                          triton: bool = True, **kwargs: Any) -> None:
             device = device or V.graph.get_current_device_or_throw()
@@ -103,6 +95,25 @@ def register() -> None:
                 self.writeline(self.wrap_kernel_call(kernel_name, call_args))
                 return
             super()._generate_kernel_call_helper(kernel_name, call_args, device=device, triton=triton, **kwargs)
+
+    class WebGPUWrapperCodegen(WebGPUKernelCalls, PythonWrapperCodegen):
+        @staticmethod
+        def create(is_subgraph: bool, subgraph_name: Any, parent_wrapper: Any, partition_signatures: Any = None):
+            if is_subgraph:
+                return WebGPUSubgraphWrapperCodegen(subgraph_name, parent_wrapper, partition_signatures)
+            return WebGPUWrapperCodegen()
+
+    class WebGPUSubgraphWrapperCodegen(WebGPUKernelCalls, SubgraphPythonWrapperCodegen):
+        """Branches of torch.cond, loop bodies, invoke_subgraph."""
+
+    class WebGPUCppWrapperCodegen:
+        supports_caching = False
+
+        @staticmethod
+        def create(*args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError(
+                "webgpu graphs can't be compiled ahead of time to a C++ library (AOTInductor, cpp_wrapper). Save the "
+                "exported program with torch.export.save and compile the loaded module: torch.compile(ep.module()).")
 
     from torch._inductor.virtualized import V  # noqa: F401  (used above)
 
@@ -189,7 +200,8 @@ def register() -> None:
 
     register_interface_for_device("webgpu", WebGPUInterface)
     register_device_op_overrides("webgpu", WebGPUDeviceOpOverrides())
-    register_backend_for_device("webgpu", WGSLScheduling, WebGPUWrapperCodegen, device_custom_pass=BackendVersion())
+    register_backend_for_device("webgpu", WGSLScheduling, WebGPUWrapperCodegen, WebGPUCppWrapperCodegen,
+                                device_custom_pass=BackendVersion())
 
 
 # Dtypes WGSL kernels can't compute in. Graph nodes reading or writing them

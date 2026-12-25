@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import struct
+from typing import Any
+
 import torch
 
 from .. import _C
@@ -9,10 +13,10 @@ from .. import _C
 _MAX_GRID = 65535
 
 
-def _word_atomic_fns(name: str, var: str, dtype: torch.dtype, off: str, add: bool) -> str:
+def _word_atomic_fns(name: str, var: str, dtype: torch.dtype, off: str, add: bool, v: str = "v") -> str:
     """st_<name> (and atomic_add_<name>) for a 32-bit dtype in an atomic binding."""
     ty = "f32" if dtype == torch.float32 else "i32"
-    out = f"fn st_{name}(i: u32, v: {ty}) {{ atomicStore(&{var}[{off} + i], bitcast<u32>(v)); }}\n"
+    out = f"fn st_{name}(i: u32, v: {ty}) {{ atomicStore(&{var}[{off} + i], bitcast<u32>({v})); }}\n"
     if add:
         if ty == "f32":
             out += (
@@ -35,6 +39,28 @@ _HALF_CODEC = {
     torch.float16: ("unpack2x16float({}).x", "f32_to_f16_bits({})"),
     torch.bfloat16: ("bitcast<f32>(({}) << 16u)", "f32_to_bf16_bits({})"),
 }
+
+
+def _narrow_atomic_add_fn(name: str, var: str, dtype: torch.dtype, off: str) -> str:
+    """atomic_add_<name> for an 8- or 16-bit integer: a compare-and-swap loop
+    on the 32-bit word holding the element."""
+    per = 4 // dtype.itemsize
+    bits, shift = 32 // per, per.bit_length() - 1
+    mask = f"{(1 << bits) - 1}u"
+    return (
+        f"fn atomic_add_{name}(i: u32, v: i32) {{\n"
+        f"    let e = {off} + i;\n"
+        f"    let p = &{var}[e >> {shift}u];\n"
+        f"    let sh = (e & {per - 1}u) * {bits}u;\n"
+        f"    var old = atomicLoad(p);\n"
+        f"    loop {{\n"
+        f"        let x = ((old >> sh) + bitcast<u32>(v)) & {mask};\n"
+        f"        let r = atomicCompareExchangeWeak(p, old, (old & ~({mask} << sh)) | (x << sh));\n"
+        f"        if (r.exchanged) {{ break; }}\n"
+        f"        old = r.old_value;\n"
+        f"    }}\n"
+        f"}}\n"
+    )
 
 
 def _half_atomic_add_fn(name: str, var: str, dtype: torch.dtype, off: str) -> str:
@@ -125,7 +151,12 @@ def buffer_declarations(buffers, mapping, error_flag: bool, nparams: int) -> str
         s.append(f"@group(0) @binding({nbind}) var<storage, read_write> err_flag: array<atomic<u32>>;")
         nbind += 1
     s.append(f"@group(0) @binding({nbind}) var<uniform> P: Params;")
+    # NVIDIA's compiler (615.78) can give two float stores the same register:
+    # after `t = select(a, b * c, m)`, storing a and t wrote t to both. Values
+    # it can't trace (opq) are safe.
+    several = sum(w and dtype == torch.float32 for _, dtype, w, _ in buffers) > 1
     for i, ((name, dtype, w, add), b) in enumerate(zip(buffers, mapping)):
+        v = "opq(v)" if several and dtype == torch.float32 else "v"
         var = f"bind{b}"
         off = f"P.offs[{i // 4}][{i % 4}]"
         ty = _CT.get(dtype, "i32")
@@ -135,15 +166,55 @@ def buffer_declarations(buffers, mapping, error_flag: bool, nparams: int) -> str
             if atomic[b] and dtype == torch.int64:
                 s.append(_i64_atomic_fns(name, var, off, add))
             elif atomic[b] and dtype.itemsize == 4:
-                s.append(_word_atomic_fns(name, var, dtype, off, add))
+                s.append(_word_atomic_fns(name, var, dtype, off, add, v))
             else:
                 s.append(_C._wgsl_store_fn(f"raw_st_{name}", var, dtype))
-                s.append(f"fn st_{name}(i: u32, v: {ty}) {{ raw_st_{name}({off} + i, v); }}")
+                s.append(f"fn st_{name}(i: u32, v: {ty}) {{ raw_st_{name}({off} + i, {v}); }}")
                 if add and dtype == torch.bool:
                     s.append(_bool_atomic_fns(name, var, off))
+                elif add and not dtype.is_floating_point:
+                    s.append(_narrow_atomic_add_fn(name, var, dtype, off))
                 elif add:
                     s.append(_half_atomic_add_fn(name, var, dtype, off))
     return "\n".join(s) + "\n"
+
+
+def i64_param(v: Any) -> tuple[int, int]:
+    """Uniform words of an int64 computed from sizes."""
+    v = int(v)
+    return v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF
+
+
+def f32_param(v: Any) -> tuple[int]:
+    """Uniform word of a float computed from sizes."""
+    try:
+        return struct.unpack("I", struct.pack("f", v))
+    except OverflowError:
+        return (0x7F800000 if v > 0 else 0xFF800000,)
+
+
+# A function on one line, or up to the first closing brace in column 0.
+_FN = re.compile(r"^fn (\w+)\((?:[^\n]*\}$|.*?^\}$)", re.M | re.S)
+_WORD = re.compile(r"\w+")
+
+
+def strip_unused_functions(source: str) -> str:
+    """Kernels embed the whole math library; the shader compiler would parse
+    and check all of it."""
+    head, entry, body = source.partition("@compute")
+    fns = {m[1]: m for m in _FN.finditer(head)}
+    live: set[str] = set()
+    words = set(_WORD.findall(body))
+    while new := (words & fns.keys()) - live:
+        live |= new
+        words = {w for n in new for w in _WORD.findall(fns[n][0])}
+    out, pos = [], 0
+    for name, m in fns.items():
+        if name not in live:
+            out.append(head[pos:m.start()])
+            pos = m.end()
+    out.append(head[pos:])
+    return "".join(out) + entry + body
 
 
 class WGSLKernelRunner:
@@ -172,7 +243,7 @@ class WGSLKernelRunner:
         kid = self.variants.get(mapping)
         if kid is None:
             decls = buffer_declarations(self.buffers, mapping, self.error_flag, self.nparams)
-            kid = _C._wgsl_compile(self.source.replace("//@BUFFERS@", decls), self.name)
+            kid = _C._wgsl_compile(strip_unused_functions(self.source.replace("//@BUFFERS@", decls)), self.name)
             self.variants[mapping] = kid
         return kid
 

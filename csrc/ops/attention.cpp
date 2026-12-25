@@ -34,21 +34,26 @@ namespace torch_webgpu::ops
                 return math;
             if (!float_dtype(q) || k.scalar_type() != q.scalar_type() || v.scalar_type() != q.scalar_type())
                 return math;
-            if (q.size(0) != k.size(0) || k.size(0) != v.size(0) || k.size(2) != v.size(2) || q.size(3) != k.size(3) ||
-                k.size(1) != v.size(1) || k.size(1) == 0 || q.size(1) % k.size(1) != 0 ||
-                (!enable_gqa && q.size(1) != k.size(1)))
+            // Symbolic while tracing dynamic shapes, where size() would pin the
+            // lengths and recompile for every new one.
+            const auto qs = q.sym_sizes(), ks = k.sym_sizes(), vs = v.sym_sizes();
+            if (qs[0] != ks[0] || ks[0] != vs[0] || ks[2] != vs[2] || qs[3] != ks[3] || ks[1] != vs[1] || ks[1] == 0 ||
+                qs[1] % ks[1] != 0 || (!enable_gqa && qs[1] != ks[1]))
                 return math;
             // Decode shapes (a few queries): the decode kernel, one workgroup
             // per query row. Otherwise the flash kernel (blocks of 16 rows).
-            const bool decode = q.size(2) <= kernels::kDecodeMaxQueries &&
-                                kernels::attention_decode_fits(k.size(2), q.size(3), v.size(3));
-            if (!decode && !kernels::attention_fits(q.size(3), v.size(3)))
+            const int64_t d = qs[3].guard_int(__FILE__, __LINE__), dv = vs[3].guard_int(__FILE__, __LINE__);
+            // (Unknown lengths take the fused call, which picks its kernel when
+            // it runs: no guard splits the range of lengths.)
+            const bool dynamic = qs[0].is_symbolic() || qs[1].is_symbolic() || qs[2].is_symbolic() || ks[2].is_symbolic();
+            const bool decode = !qs[2].is_symbolic() && qs[2] <= kernels::kDecodeMaxQueries && ks[2] >= 1 &&
+                                kernels::attention_decode_fits(1, d, dv);
+            if (!decode && !kernels::attention_fits(d, dv))
                 return math;
             // The flash kernel works on blocks of 16 query rows; for other
             // short query blocks the math path parallelizes better over keys,
             // unless its materialized scores would be large.
-            const double score_bytes = 4.0 * q.size(0) * q.size(1) * q.size(2) * k.size(2);
-            if (!decode && q.size(2) < 16 && score_bytes < 64.0 * (1 << 20))
+            if (!dynamic && !decode && qs[2] < 16 && qs[0] * qs[1] * qs[2] * ks[2] < int64_t(16) << 20)
                 return math;
             if (mask.has_value() && mask->defined())
             {
@@ -56,7 +61,7 @@ namespace torch_webgpu::ops
                     return math;
                 try
                 {
-                    (void)mask->expand({q.size(0), q.size(1), q.size(2), k.size(2)});
+                    (void)mask->expand_symint({qs[0], qs[1], qs[2], ks[2]});
                 }
                 catch (const c10::Error &)
                 {

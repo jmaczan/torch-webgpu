@@ -98,6 +98,61 @@ namespace torch_webgpu::core
                             { return source; }, label);
     }
 
+    PendingPipeline::PendingPipeline(std::string source, std::string label)
+        : source_(std::move(source)), label_(std::move(label)), result_(std::make_shared<Result>())
+    {
+        auto &ctx = Context::get();
+        std::lock_guard<std::recursive_mutex> g(ctx.mutex());
+        auto it = cache().find(source_);
+        if (it != cache().end())
+        {
+            ready_ = &it->second;
+            return;
+        }
+        const auto &device = ctx.device();
+        wgpu::ShaderSourceWGSL wgsl{};
+        wgsl.code = wgpu::StringView{source_.data(), source_.size()};
+        wgpu::ShaderModuleDescriptor sm_desc{};
+        sm_desc.nextInChain = &wgsl;
+        sm_desc.label = label_.c_str();
+        // Errors are reported by finish(), which builds a failed shader again.
+        device.PushErrorScope(wgpu::ErrorFilter::Validation);
+        wgpu::ShaderModule module = device.CreateShaderModule(&sm_desc);
+        device.PopErrorScope(wgpu::CallbackMode::AllowSpontaneous,
+                             [](wgpu::PopErrorScopeStatus, wgpu::ErrorType, wgpu::StringView) {});
+        wgpu::ComputePipelineDescriptor p_desc{};
+        p_desc.label = label_.c_str();
+        p_desc.compute.module = module;
+        p_desc.compute.entryPoint = "main";
+        future_ = device.CreateComputePipelineAsync(
+            &p_desc, wgpu::CallbackMode::WaitAnyOnly,
+            [result = result_](wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline p, wgpu::StringView)
+            {
+                if (status == wgpu::CreatePipelineAsyncStatus::Success)
+                    result->pipeline = std::move(p);
+            });
+    }
+
+    const Pipeline &PendingPipeline::finish()
+    {
+        auto &ctx = Context::get();
+        std::lock_guard<std::recursive_mutex> g(ctx.mutex());
+        if (ready_)
+            return *ready_;
+        auto it = cache().find(source_);
+        if (it == cache().end())
+        {
+            ctx.wait(future_);
+            if (!result_->pipeline)
+                return get_pipeline(source_, label_.c_str()); // raises the error
+            maybe_dump(source_, label_.c_str());
+            Pipeline p{result_->pipeline, result_->pipeline.GetBindGroupLayout(0), label_};
+            it = cache().emplace(source_, std::move(p)).first;
+        }
+        ready_ = &it->second;
+        return *ready_;
+    }
+
     size_t pipeline_cache_size()
     {
         std::lock_guard<std::recursive_mutex> g(Context::get().mutex());

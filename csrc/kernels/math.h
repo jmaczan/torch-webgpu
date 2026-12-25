@@ -194,8 +194,19 @@ fn gcd_i(x: i32, y: i32) -> i32 {
 }
 
 // Python-style modulo (sign of divisor), as torch.remainder.
+// Exact while |a / b| < 2^23: the rounded quotient can be off by one next to
+// a multiple of b, which the last two steps correct.
+fn fmod_f(a: f32, b: f32) -> f32 {
+    let ab = abs(b);
+    if ((bitcast<u32>(b) & 0x7fffffffu) == 0x7f800000u && abs(a) <= 3.4028234e38) { return a; }
+    let x = abs(a);
+    var m = fma(-trunc(x / ab), ab, x);
+    if (m < 0.0) { m = m + ab; }
+    if (m >= ab) { m = m - ab; }
+    return select(m, -m, a < 0.0);
+}
 fn remainder_f(a: f32, b: f32) -> f32 {
-    var m = a - b * trunc(a / b);
+    var m = fmod_f(a, b);
     if (m != 0.0 && ((b < 0.0) != (m < 0.0))) { m = m + b; }
     return m;
 }
@@ -205,7 +216,6 @@ fn remainder_i(a: i32, b: i32) -> i32 {
     if (m != 0 && ((b < 0) != (m < 0))) { m = m + b; }
     return m;
 }
-fn fmod_f(a: f32, b: f32) -> f32 { return a - b * trunc(a / b); }
 
 // torch.div(..., rounding_mode='floor'), mirroring c10::div_floor_floating.
 fn div_floor_f(a: f32, b: f32) -> f32 {
@@ -214,11 +224,11 @@ fn div_floor_f(a: f32, b: f32) -> f32 {
     var d = (a - m) / b;
     if (m != 0.0 && ((b < 0.0) != (m < 0.0))) { d = d - 1.0; }
     var fd: f32;
-    if (d != 0.0) {
+    if (d == 0.0) {
+        fd = select(0.0, -0.0, (a / b) < 0.0);
+    } else {  // (NaN too: d != 0.0 would be false for it)
         fd = floor(d);
         if (d - fd > 0.5) { fd = fd + 1.0; }
-    } else {
-        fd = select(0.0, -0.0, (a / b) < 0.0);
     }
     return fd;
 }
