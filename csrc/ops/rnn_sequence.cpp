@@ -225,11 +225,13 @@ c = gh * w.y;
             bool has_state() const { return mode == kLSTM; }      // forward c
             bool has_carry() const { return mode != kTanh && mode != kRelu; } // backward c
 
-            // [H, H, 4]: w[unit][k][gate], or w[k][unit][gate] for backward.
-            Tensor pack(const Tensor &w_hh, bool transposed) const
+            // The recurrent weight as [k][unit][gate]. Adjacent invocations
+            // compute adjacent units, so they read adjacent weights (with
+            // units first this is up to 5x slower).
+            Tensor pack(const Tensor &w_hh, bool backward) const
             {
                 Tensor v = w_hh.view({G, H, H});
-                v = transposed ? v.permute({2, 1, 0}) : v.permute({1, 2, 0});
+                v = backward ? v.permute({1, 2, 0}) : v.permute({2, 1, 0});
                 if (G == 1)
                     return v.squeeze(-1).contiguous();
                 if (G == 4)
@@ -263,7 +265,7 @@ c = gh * w.y;
 
             auto source = [&]
             {
-                std::string s = cell.head() + "const LANES = " + str(lanes) + "u;\nconst KL = " + str(KL) + "u;\n" +
+                std::string s = cell.head() + "const LANES = " + str(lanes) + "u;\nconst UNITS = " + str(S / lanes) + "u;\nconst KL = " + str(KL) + "u;\n" +
                                 "var<workgroup> vw: array<" + VT + ", " + str(H) + ">;\n" +
                                 (lanes > 1 ? "var<workgroup> part: array<" + AT + ", " + str(S) + ">;\n" : "") +
                                 "@compute @workgroup_size(" + str(S) + R"()
@@ -272,8 +274,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (b >= P.x0) { return; }
     let N = P.x1;
     let T = P.x4;
-    let lane = lid % LANES;
-    let j0 = lid / LANES;
+    let lane = lid / UNITS;
+    let j0 = lid % UNITS;
 )" + (carry ? "    var cs: array<f32, " + str(per) + ">;\n" : "") +
                                 "    for (var q = 0u; q < " + str(per) + "u; q++) {\n        let j = j0 + q * " + str(S) + "u;\n" +
                                 (carry ? "        cs[q] = 0.0;\n" : "") + "        if (j < H && lane == 0u) {\n" +
@@ -287,13 +289,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                               : std::string("        let start = t == 0u;\n");
                 s += "        workgroupBarrier();\n        var as_: array<" + AT + ", " + str(per) + ">;\n        for (var q = 0u; q < " + str(per) +
                      "u; q++) {\n            let j = j0 + q * " + str(S) + "u;\n            var acc = " + AT + "(0.0);\n            if (j < H) {\n" +
-                     "                let base = j * H;\n                for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {\n" +
-                     "                    acc += " + (backward ? cell.dot("w_ld(j, k, 0u)", "vw[k]") : "w_ld(j, k, 0u) * vw[k]") +
+                     "                for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {\n" +
+                     "                    acc += " + (backward ? cell.dot("w_ld(k, j, 0u)", "vw[k]") : "w_ld(k, j, 0u) * vw[k]") +
                      ";\n                }\n            }\n            as_[q] = acc;\n        }\n" +
                      (lanes > 1 ? "        part[lid] = as_[0];\n" : "") + "        workgroupBarrier();\n" +
                      "        if (lane == 0u) {\n            for (var q = 0u; q < " + str(per) + "u; q++) {\n                let j = j0 + q * " + str(S) +
                      "u;\n                if (j >= H) { continue; }\n                var a = as_[q];\n" +
-                     (lanes > 1 ? "                for (var l = 1u; l < LANES; l++) { a += part[lid + l]; }\n" : "") +
+                     (lanes > 1 ? "                for (var l = 1u; l < LANES; l++) { a += part[lid + l * UNITS]; }\n" : "") +
                      (carry ? "                var c = cs[q];\n" : "") + (backward ? "" : "                let hp = vw[j];\n") + body +
                      (carry ? "                cs[q] = c;\n" : "") + "                vw[j] = " + (backward ? "e" : "h") + ";\n            }\n        }\n    }\n" +
                      "    workgroupBarrier();\n    if (lane == 0u) {\n        for (var q = 0u; q < " + str(per) + "u; q++) {\n            let j = j0 + q * " +
@@ -340,24 +342,24 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                     share += "    " + part + "] = acc" + q + ";\n";
                     rows += "    if (g * R + " + q + "u < P.x1) {\n        let b = g * R + " + q + "u;\n        let row = P.x0 + b;\n        var a = acc" + q + ";\n";
                     for (int64_t l = 1; l < lanes; ++l)
-                        rows += "        a += " + part + " + " + str(l * R) + "u];\n";
+                        rows += "        a += " + part + " + " + str(l * units * R) + "u];\n";
                     rows += (carry ? "        var c = c_ld(b, j, 0u);\n" : "") +
                             (backward ? std::string("        let start = b >= P.x5;\n") : "        let hp = old" + lane_of + ";\n") + body +
                             (carry ? "        c_st(b, j, 0u, c);\n" : "") +
                             (backward ? "        v_st(1u - P.x3, (g * H + j) * R + " + q + "u, 0u, e);\n" : "        out" + lane_of + " = h;\n") + "    }\n";
                 }
-                return cell.head() + "const LANES = " + str(lanes) + "u;\nconst KL = " + str(KL) + "u;\nconst R = " + str(R) + "u;\n" +
+                return cell.head() + "const UNITS = " + str(units) + "u;\nconst KL = " + str(KL) + "u;\nconst R = " + str(R) + "u;\n" +
                        (lanes > 1 ? "var<workgroup> part: array<" + AT + ", " + str(S * R) + ">;\n" : "") + "@compute @workgroup_size(" + str(S) + R"()
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let item = wid.x + wid.y * P.row;
     let g = item / )" + str(unit_groups) +
-                       "u;\n    let j = (item % " + str(unit_groups) + "u) * " + str(units) + R"(u + lid / LANES;
-    let lane = lid % LANES;
+                       "u;\n    let j = (item % " + str(unit_groups) + R"(u) * UNITS + lid % UNITS;
+    let lane = lid / UNITS;
     let N = P.x2;
     if (g >= P.x4) { return; }
 )" + init + R"(    if (j < H) {
         for (var k = lane * KL; k < min(H, (lane + 1u) * KL); k++) {
-            let w = w_ld(j, k, 0u);
+            let w = w_ld(k, j, 0u);
 )" + (backward ? "" : "            let v = v_ld(P.x3, g, k);\n") + add + "        }\n    }\n" +
                        (lanes > 1 ? share + "    workgroupBarrier();\n" : "") + "    if (lane != 0u || j >= H) { return; }\n" +
                        (backward ? "" : "    let old = v_ld(P.x3, g, j);\n    var out = old;\n") + rows +
