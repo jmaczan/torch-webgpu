@@ -9,6 +9,7 @@
 
 #include <ATen/ATen.h>
 #include <c10/core/Allocator.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <webgpu/webgpu_cpp.h>
 
 #include <cstdint>
@@ -33,6 +34,7 @@ namespace torch_webgpu::core
         int64_t allocated_bytes = 0;      // bytes in live tensors (capacity)
         int64_t reserved_bytes = 0;       // live + cached bytes
         int64_t peak_allocated_bytes = 0; // high-water mark of allocated_bytes
+        int64_t peak_reserved_bytes = 0;  // high-water mark of reserved_bytes
         int64_t num_allocs = 0;           // allocate() calls that hit the device
         int64_t num_cache_hits = 0;       // allocate() calls served from the pool
         int64_t num_ooms = 0;
@@ -45,6 +47,9 @@ namespace torch_webgpu::core
     void reset_peak_memory_stats();
     // Releases all cached (unused) buffers back to the driver.
     void empty_cache();
+    // (free, total) device memory in bytes. WebGPU doesn't report what other
+    // processes use, so "free" is the total minus what this one reserves.
+    std::pair<size_t, size_t> memory_info();
 
     // Live allocation containing virtual address `ptr`, or nullptr.
     Allocation *find_allocation(const void *ptr);

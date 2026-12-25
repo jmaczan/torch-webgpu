@@ -38,13 +38,19 @@ PYBIND11_MODULE(_C, m)
     m.def("_is_available", &core::is_available);
     m.def("_device_count", []
           { return core::is_available() ? 1 : 0; });
+    // Other Python threads run while this one waits for the GPU.
+    using release_gil = py::call_guard<py::gil_scoped_release>;
     m.def("_synchronize", []
-          { core::Stream::get().synchronize(); });
+          { core::Stream::get().synchronize(); }, release_gil());
     m.def("_context_created", &core::Context::created);
     m.def("_shutdown", []
-          { core::Context::get().shutdown(); });
+          { core::Context::get().shutdown(); }, release_gil());
+    m.def("_in_bad_fork", &core::in_bad_fork);
+    // Tests only: what happens when the GPU is reset.
+    m.def("_lose_device", []
+          { core::Context::get().device().ForceLoss(wgpu::DeviceLostReason::Unknown, "forced by a test"); }, release_gil());
     m.def("_flush", []
-          { core::Stream::get().flush(); });
+          { core::Stream::get().flush(); }, release_gil());
 
     m.def("_device_info", []
           {
@@ -62,6 +68,7 @@ PYBIND11_MODULE(_C, m)
               d["shader_f16"] = ctx.has_f16();
               d["subgroups"] = ctx.has_subgroups();
               d["timestamp_query"] = ctx.has_timestamp_query();
+              d["total_memory"] = ctx.device_memory();
               d["max_buffer_size"] = l.maxBufferSize;
               d["max_storage_buffer_binding_size"] = l.maxStorageBufferBindingSize;
               d["max_storage_buffers_per_shader_stage"] = l.maxStorageBuffersPerShaderStage;
@@ -78,12 +85,14 @@ PYBIND11_MODULE(_C, m)
               d["allocated_bytes"] = s.allocated_bytes;
               d["reserved_bytes"] = s.reserved_bytes;
               d["peak_allocated_bytes"] = s.peak_allocated_bytes;
+              d["peak_reserved_bytes"] = s.peak_reserved_bytes;
               d["num_allocs"] = s.num_allocs;
               d["num_cache_hits"] = s.num_cache_hits;
               d["num_ooms"] = s.num_ooms;
               return d; });
     m.def("_reset_peak_memory_stats", &core::reset_peak_memory_stats);
-    m.def("_empty_cache", &core::empty_cache);
+    m.def("_empty_cache", &core::empty_cache, release_gil());
+    m.def("_memory_info", &core::memory_info);
 
     m.def("_runtime_stats", []
           {

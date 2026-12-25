@@ -23,7 +23,9 @@ namespace torch_webgpu::core
             return (size + kLargeRound - 1) / kLargeRound * kLargeRound;
         }
 
-        class CachingAllocator final : public c10::Allocator
+        std::string mib(uint64_t bytes) { return std::to_string((bytes + (1 << 20) - 1) >> 20) + " MiB"; }
+
+        class CachingAllocator final : public c10::DeviceAllocator
         {
         public:
             at::DataPtr allocate(size_t size) override
@@ -52,16 +54,65 @@ namespace torch_webgpu::core
             {
                 std::lock_guard<std::mutex> g(mutex_);
                 stats_.peak_allocated_bytes = stats_.allocated_bytes;
+                stats_.peak_reserved_bytes = stats_.reserved_bytes;
             }
 
             void empty_cache()
             {
+                Stream::get().flush();
+                {
+                    std::lock_guard<std::mutex> g(mutex_);
+                    if (pool_.empty())
+                        return;
+                    for (auto &[cap, buf] : pool_)
+                        stats_.reserved_bytes -= static_cast<int64_t>(cap);
+                    pool_.clear();
+                }
+                // Dawn frees the memory of dropped buffers when a submission
+                // made after the drop has finished, and only when it is
+                // ticked: without this the next allocation could still fail.
+                const uint32_t zero = 0;
+                auto &ctx = Context::get();
+                const auto &scratch = dummy_buffer();
+                std::lock_guard<std::recursive_mutex> g(ctx.mutex());
+                ctx.queue().WriteBuffer(scratch, 0, &zero, sizeof(zero));
+                ctx.queue().Submit(0, nullptr);
+                Stream::get().wait_submitted();
+                ctx.device().Tick();
+            }
+
+            // ---- c10::DeviceAllocator (torch.accelerator's memory API) ----
+            bool initialized() override { return Context::created(); }
+            void emptyCache(c10::MempoolId_t) override { empty_cache(); }
+            void recordStream(const c10::DataPtr &, c10::Stream) override {} // one in-order queue
+            c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex) override
+            {
+                const MemoryStats s = stats();
+                c10::CachingDeviceAllocator::DeviceStats d;
+                const auto all = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+                for (auto *b : {&d.allocated_bytes[all], &d.active_bytes[all]})
+                {
+                    b->current = s.allocated_bytes;
+                    b->peak = s.peak_allocated_bytes;
+                }
+                d.reserved_bytes[all].current = s.reserved_bytes;
+                d.reserved_bytes[all].peak = s.peak_reserved_bytes;
+                d.num_ooms = s.num_ooms;
+                d.num_device_alloc = s.num_allocs;
+                return d;
+            }
+            void resetAccumulatedStats(c10::DeviceIndex) override
+            {
                 std::lock_guard<std::mutex> g(mutex_);
-                for (auto &[cap, buf] : pool_)
-                    stats_.reserved_bytes -= static_cast<int64_t>(cap);
-                // Dropping the last reference is enough: Dawn keeps the
-                // memory alive until in-flight GPU work referencing it ends.
-                pool_.clear();
+                stats_.num_allocs = stats_.num_cache_hits = stats_.num_ooms = 0;
+            }
+            void resetPeakStats(c10::DeviceIndex) override { reset_peak(); }
+            std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex) override
+            {
+                const size_t total = Context::get().device_memory();
+                TORCH_CHECK(total > 0, "torch_webgpu: this adapter doesn't report its memory size");
+                const size_t used = static_cast<size_t>(stats().reserved_bytes);
+                return {total > used ? total - used : 0, total};
             }
 
             Allocation *find(const void *ptr)
@@ -95,9 +146,9 @@ namespace torch_webgpu::core
             Allocation *acquire(size_t size)
             {
                 const uint64_t max_buffer = Context::get().limits().maxBufferSize / 4 * 4;
-                TORCH_CHECK(size <= max_buffer, "torch_webgpu: a tensor of ", size,
-                            " bytes exceeds this device's maximum buffer size (maxBufferSize = ", max_buffer,
-                            " bytes). Use a smaller tensor or dtype, or a device with larger limits.");
+                TORCH_CHECK_WITH(OutOfMemoryError, size <= max_buffer, "torch_webgpu: a tensor of ", size,
+                                 " bytes exceeds this device's maximum buffer size (maxBufferSize = ", max_buffer,
+                                 " bytes). Use a smaller tensor or dtype, or a device with larger limits.");
                 // Rounding up for reuse must not cross the device limit.
                 const size_t cap = std::max<size_t>(std::min<size_t>(round_size(size), max_buffer), (size + 3) / 4 * 4);
                 {
@@ -120,7 +171,6 @@ namespace torch_webgpu::core
                 if (!buffer)
                 {
                     // Free the cache and retry once before giving up.
-                    Stream::get().synchronize();
                     empty_cache();
                     buffer = create(cap);
                 }
@@ -132,12 +182,15 @@ namespace torch_webgpu::core
                         stats_.num_ooms++;
                     }
                     TORCH_CHECK_WITH(OutOfMemoryError, false,
-                                     "torch_webgpu: out of memory trying to allocate ", size, " bytes (",
-                                     s.allocated_bytes, " bytes allocated, ", s.reserved_bytes, " bytes reserved)");
+                                     // " out of memory." is what libraries (accelerate) look for.
+                                     "torch_webgpu: webgpu out of memory. Tried to allocate ", mib(size), " (",
+                                     mib(s.allocated_bytes), " allocated by tensors, ", mib(s.reserved_bytes),
+                                     " reserved by this process)");
                 }
                 std::lock_guard<std::mutex> g(mutex_);
                 stats_.num_allocs++;
                 stats_.reserved_bytes += static_cast<int64_t>(cap);
+                stats_.peak_reserved_bytes = std::max(stats_.peak_reserved_bytes, stats_.reserved_bytes);
                 auto *a = new Allocation{std::move(buffer), size, cap};
                 on_alloc(cap);
                 register_va(a);
@@ -181,7 +234,8 @@ namespace torch_webgpu::core
 
             void release(Allocation *a)
             {
-                if (!a)
+                // A forked child must not touch the driver: leak.
+                if (!a || in_bad_fork())
                     return;
                 std::lock_guard<std::mutex> g(mutex_);
                 stats_.allocated_bytes -= static_cast<int64_t>(a->capacity);
@@ -218,9 +272,10 @@ namespace torch_webgpu::core
     void reset_peak_memory_stats() { CachingAllocator::instance().reset_peak(); }
     void empty_cache()
     {
-        Stream::get().flush();
-        CachingAllocator::instance().empty_cache();
+        if (Context::created())
+            CachingAllocator::instance().empty_cache();
     }
+    std::pair<size_t, size_t> memory_info() { return CachingAllocator::instance().getMemoryInfo(0); }
 
     REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &CachingAllocator::instance());
 }

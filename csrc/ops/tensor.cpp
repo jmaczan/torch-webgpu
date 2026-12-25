@@ -66,6 +66,16 @@ namespace torch_webgpu::ops
                         "torch_webgpu: invalid device ", *device, " (only webgpu:0 is available)");
         }
 
+        // Zeros without memory (forward-mode AD uses them for missing tangents).
+        at::Tensor efficient_zero_tensor(c10::IntArrayRef size, std::optional<at::ScalarType> dtype,
+                                         std::optional<at::Layout>, std::optional<at::Device>, std::optional<bool>)
+        {
+            static at::native::ZeroTensorAllocator allocator(at::Device(at::kPrivateUse1, 0));
+            const auto keys = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1) | c10::DispatchKeySet(c10::DispatchKey::ZeroTensor);
+            return at::detail::empty_generic(size, &allocator, keys, dtype.value_or(at::get_default_dtype_as_scalartype()),
+                                             std::nullopt);
+        }
+
         at::Tensor empty_memory_format(c10::IntArrayRef size, std::optional<at::ScalarType> dtype,
                                        std::optional<at::Layout> layout, std::optional<at::Device> device,
                                        std::optional<bool> pin_memory,
@@ -524,6 +534,7 @@ namespace torch_webgpu::ops
     {
         m.impl("empty.memory_format", TORCH_FN(empty_memory_format));
         m.impl("empty_strided", TORCH_FN(empty_strided));
+        m.impl("_efficientzerotensor", TORCH_FN(efficient_zero_tensor));
         m.impl("resize_", TORCH_FN(resize_));
         m.impl("set_.source_Storage", TORCH_FN(set_source_storage));
         m.impl("set_.source_Storage_storage_offset", TORCH_FN(set_storage));

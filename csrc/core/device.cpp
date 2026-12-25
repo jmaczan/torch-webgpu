@@ -5,12 +5,14 @@
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/CPUAllocator.h>
+#include <torch/csrc/profiler/stubs/base.h>
 
 #include "core/allocator.h"
 #include "core/context.h"
 #include "core/generator.h"
 #include "core/stream.h"
 
+#include <chrono>
 #include <random>
 
 namespace torch_webgpu::core
@@ -52,11 +54,40 @@ namespace torch_webgpu::core
 
             // Single in-order queue: events are ordering no-ops; waiting on one
             // means waiting for all submitted work.
-            void record(void **event, const c10::Stream &, const c10::DeviceIndex, const c10::EventFlag) const override
+            // Timed events (BACKEND_DEFAULT) wait for it when recorded, too,
+            // and take a host timestamp (nanoseconds; 0: untimed).
+            void record(void **event, const c10::Stream &, const c10::DeviceIndex, const c10::EventFlag flag) const override
             {
                 if (*event == nullptr)
-                    *event = new int(0);
-                Stream::get().flush();
+                    *event = new int64_t(0);
+                auto &ns = *static_cast<int64_t *>(*event);
+                if (flag == c10::EventFlag::BACKEND_DEFAULT)
+                {
+                    Stream::get().synchronize();
+                    ns = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+                }
+                else
+                {
+                    Stream::get().flush();
+                    ns = 0;
+                }
+            }
+            double elapsedTime(void *start, void *end, const c10::DeviceIndex) const override
+            {
+                TORCH_CHECK(start && end && *static_cast<int64_t *>(start) && *static_cast<int64_t *>(end),
+                            "torch_webgpu: both events must be created with enable_timing=True and recorded before "
+                            "calling elapsed_time");
+                return double(*static_cast<int64_t *>(end) - *static_cast<int64_t *>(start)) / 1e6;
+            }
+            // The dtypes kernels compute with (others run through the CPU).
+            c10::DeviceCapability getDeviceCapability(c10::Device) const override
+            {
+                c10::DeviceCapability cap;
+                cap.capability_data.capability_bits = 0;
+                auto &t = cap.capability_data.supported_scalar_types;
+                t.has_Float = t.has_Half = t.has_BFloat16 = t.has_ComplexFloat = 1;
+                t.has_Long = t.has_Int = t.has_Short = t.has_Char = t.has_Byte = t.has_Bool = 1;
+                return cap;
             }
             void block(void *, const c10::Stream &) const override {}
             bool queryEvent(void *) const override
@@ -66,7 +97,7 @@ namespace torch_webgpu::core
             }
             void destroyEvent(void *event, const c10::DeviceIndex) const noexcept override
             {
-                delete static_cast<int *>(event);
+                delete static_cast<int64_t *>(event);
             }
             void synchronizeEvent(void *) const override { Stream::get().synchronize(); }
             bool queryStream(const c10::Stream &) const override
@@ -182,6 +213,39 @@ namespace torch_webgpu::core
         {
             RegisterHooks() { at::RegisterPrivateUse1HooksInterface(new Hooks()); }
         };
+
+        // torch.autograd.profiler.profile(use_device="webgpu"): the device
+        // time of an op is the time between two synchronizations around it.
+        // (torch.webgpu.profiler times kernels with timestamp queries.)
+        struct ProfilerMethods final : public torch::profiler::impl::ProfilerStubs
+        {
+            using Event = torch::profiler::impl::ProfilerVoidEventStub;
+            void record(c10::DeviceIndex *device, Event *event, int64_t *cpu_ns) const override
+            {
+                Stream::get().synchronize();
+                const int64_t ns = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+                if (device)
+                    *device = 0;
+                *event = std::make_shared<int64_t>(ns);
+                if (cpu_ns)
+                    *cpu_ns = ns;
+            }
+            float elapsed(const Event *a, const Event *b) const override // microseconds
+            {
+                return static_cast<float>(*static_cast<const int64_t *>(b->get()) - *static_cast<const int64_t *>(a->get())) / 1e3f;
+            }
+            void mark(const char *) const override {}
+            void rangePush(const char *) const override {}
+            void rangePop() const override {}
+            bool enabled() const override { return true; }
+            void onEachDevice(std::function<void(int)> op) const override { op(0); }
+            void synchronize() const override { Stream::get().synchronize(); }
+        };
+        struct RegisterProfiler
+        {
+            RegisterProfiler() { torch::profiler::impl::registerPrivateUse1Methods(new ProfilerMethods()); }
+        };
+        static RegisterProfiler register_profiler;
         static RegisterHooks register_hooks;
     }
 }

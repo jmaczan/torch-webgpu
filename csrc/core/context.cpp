@@ -3,10 +3,16 @@
 #include <c10/util/Exception.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <vector>
+
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 namespace torch_webgpu::core
 {
@@ -116,18 +122,39 @@ namespace torch_webgpu::core
     namespace
     {
         std::atomic<bool> context_created{false};
+        std::atomic<bool> bad_fork{false};
     }
+
+    bool in_bad_fork() { return bad_fork.load(std::memory_order_relaxed); }
 
     bool Context::created() { return context_created.load(); }
 
     Context &Context::get()
     {
+        TORCH_CHECK(!in_bad_fork(), "torch_webgpu: cannot use the webgpu device in a forked subprocess, because the "
+                                    "parent process already used it. Start the subprocess with the 'spawn' method "
+                                    "(torch.multiprocessing.get_context('spawn'), DataLoader(multiprocessing_context="
+                                    "'spawn')), or keep webgpu tensors out of it.");
         // Intentionally leaked: Dawn objects must not be destroyed during
         // static destruction (the driver may already be gone at that point).
         static Context *ctx = []
         {
             auto *c = new Context();
             context_created.store(true);
+#ifndef _WIN32
+            pthread_atfork(nullptr, nullptr, []
+                           {
+                               bad_fork.store(true);
+#ifdef __linux__
+                               // exit() in the child would run the GPU driver's
+                               // handlers, which wait for threads that don't
+                               // exist here. This one runs before those the
+                               // parent registered, and ends the process.
+                               on_exit([](int status, void *)
+                                       { std::fflush(nullptr); _exit(status); }, nullptr);
+#endif
+                           });
+#endif
             return c;
         }();
         return *ctx;
@@ -198,6 +225,17 @@ namespace torch_webgpu::core
             info_.description = to_string(ainfo.description);
             info_.backend = backend_name(ainfo.backendType);
             info_.adapter_type = adapter_type_name(ainfo.adapterType);
+        }
+
+        if (adapter_.HasFeature(wgpu::FeatureName::AdapterPropertiesMemoryHeaps))
+        {
+            wgpu::AdapterPropertiesMemoryHeaps heaps{};
+            wgpu::AdapterInfo minfo{};
+            minfo.nextInChain = &heaps;
+            if (adapter_.GetInfo(&minfo) == wgpu::Status::Success)
+                for (size_t i = 0; i < heaps.heapCount; ++i)
+                    if (heaps.heapInfo[i].properties & wgpu::HeapProperty::DeviceLocal)
+                        device_memory_ = std::max<uint64_t>(device_memory_, heaps.heapInfo[i].size);
         }
 
         wgpu::Limits adapter_limits{};
@@ -359,6 +397,9 @@ namespace torch_webgpu::core
         }
         if (device_lost_.load() && msg.empty())
             msg = "WebGPU device lost";
+        if (device_lost_.load())
+            msg += " (the GPU was reset, or its driver failed). Tensors on the device are gone, and the device can't be "
+                   "used again in this process: restart it.";
         TORCH_CHECK(msg.empty(), "torch_webgpu: ", msg);
     }
 }

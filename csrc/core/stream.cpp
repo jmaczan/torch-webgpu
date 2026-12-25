@@ -380,16 +380,24 @@ namespace torch_webgpu::core
         flush_locked();
     }
 
-    void Stream::synchronize()
+    wgpu::QueueWorkDoneStatus Stream::wait_submitted()
     {
         auto &ctx = Context::get();
         std::lock_guard<std::recursive_mutex> g(ctx.mutex());
-        flush_locked();
         wgpu::QueueWorkDoneStatus result = wgpu::QueueWorkDoneStatus::Success;
         submit_pending_ = false; // (everything submitted is done below)
         ctx.wait(ctx.queue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
                                                  [&](wgpu::QueueWorkDoneStatus status, wgpu::StringView)
                                                  { result = status; }));
+        return result;
+    }
+
+    void Stream::synchronize()
+    {
+        auto &ctx = Context::get();
+        std::lock_guard<std::recursive_mutex> g(ctx.mutex());
+        flush_locked();
+        const wgpu::QueueWorkDoneStatus result = wait_submitted();
         ctx.check_errors();
         TORCH_CHECK(result == wgpu::QueueWorkDoneStatus::Success, "torch_webgpu: queue synchronization failed");
         if (error_flag_dirty_)

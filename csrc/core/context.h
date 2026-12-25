@@ -41,6 +41,8 @@ namespace torch_webgpu::core
         bool has_f16() const { return has_f16_; }
         bool has_subgroups() const { return has_subgroups_; }
         bool has_timestamp_query() const { return has_timestamp_query_; }
+        // Bytes of device-local memory, 0 if the adapter doesn't tell.
+        uint64_t device_memory() const { return device_memory_; }
 
         // Global lock for everything that touches the device/queue/encoder.
         // Recursive because ops call other ops.
@@ -74,6 +76,7 @@ namespace torch_webgpu::core
         bool has_f16_ = false;
         bool has_subgroups_ = false;
         bool has_timestamp_query_ = false;
+        uint64_t device_memory_ = 0;
 
         std::recursive_mutex mutex_;
         std::mutex error_mutex_;
@@ -82,9 +85,14 @@ namespace torch_webgpu::core
         std::atomic<bool> device_lost_{false};
     };
 
+    // True in a process forked after the context was created: the GPU driver's
+    // state doesn't survive fork(), so nothing may touch the device there.
+    bool in_bad_fork();
+
     // True when the context can be (or has been) created. Never throws.
     bool is_available();
 
-    // Debug logging, enabled with TORCH_WEBGPU_DEBUG=1.
+    // TORCH_WEBGPU_DEBUG=1: debug logging, and every kernel launch waits for
+    // the GPU so that asynchronous errors are raised by the op causing them.
     bool debug_enabled();
 }

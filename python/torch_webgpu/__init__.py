@@ -94,7 +94,7 @@ def _shutdown_at_exit() -> None:
     # recompiles hot shaders in the background) that crash the process if
     # exit() destroys the driver's globals under them; destroying the device
     # stops them.
-    if not _C._context_created():
+    if not _C._context_created() or _C._in_bad_fork():
         return
     for step in (_C._synchronize, _C._shutdown):
         try:
