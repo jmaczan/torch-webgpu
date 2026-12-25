@@ -28,6 +28,8 @@ namespace torch_webgpu::core
     {
     public:
         static Context &get();
+        // Whether get() has created the context.
+        static bool created();
 
         const wgpu::Instance &instance() const { return instance_; }
         const wgpu::Adapter &adapter() const { return adapter_; }
@@ -54,6 +56,9 @@ namespace torch_webgpu::core
         void check_errors();
 
         bool device_lost() const { return device_lost_.load(); }
+
+        // Destroys the device (process exit only: nothing can run afterwards).
+        void shutdown();
 
     private:
         Context();

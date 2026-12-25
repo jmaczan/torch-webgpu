@@ -113,12 +113,30 @@ namespace torch_webgpu::core
         return enabled;
     }
 
+    namespace
+    {
+        std::atomic<bool> context_created{false};
+    }
+
+    bool Context::created() { return context_created.load(); }
+
     Context &Context::get()
     {
         // Intentionally leaked: Dawn objects must not be destroyed during
         // static destruction (the driver may already be gone at that point).
-        static Context *ctx = new Context();
+        static Context *ctx = []
+        {
+            auto *c = new Context();
+            context_created.store(true);
+            return c;
+        }();
         return *ctx;
+    }
+
+    void Context::shutdown()
+    {
+        std::lock_guard<std::recursive_mutex> g(mutex_);
+        device_.Destroy();
     }
 
     bool is_available()

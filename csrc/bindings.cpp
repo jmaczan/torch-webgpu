@@ -40,6 +40,9 @@ PYBIND11_MODULE(_C, m)
           { return core::is_available() ? 1 : 0; });
     m.def("_synchronize", []
           { core::Stream::get().synchronize(); });
+    m.def("_context_created", &core::Context::created);
+    m.def("_shutdown", []
+          { core::Context::get().shutdown(); });
     m.def("_flush", []
           { core::Stream::get().flush(); });
 

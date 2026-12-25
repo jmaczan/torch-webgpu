@@ -64,18 +64,23 @@ from . import _inductor  # noqa: E402
 _inductor.register()
 
 
-def _drain_queue_at_exit() -> None:
-    # Let submitted GPU work finish before the interpreter (and the GPU
-    # driver's libraries) tear down; work still in flight during unloading
-    # can crash the process at exit.
-    try:
-        _C._synchronize()
-    except Exception:  # noqa: BLE001 - never fail interpreter shutdown
-        pass
+def _shutdown_at_exit() -> None:
+    # Finish submitted GPU work and destroy the device before the process
+    # unloads the GPU driver. The driver has threads of its own (NVIDIA's
+    # recompiles hot shaders in the background) that crash the process if
+    # exit() destroys the driver's globals under them; destroying the device
+    # stops them.
+    if not _C._context_created():
+        return
+    for step in (_C._synchronize, _C._shutdown):
+        try:
+            step()
+        except Exception:  # noqa: BLE001 - never fail interpreter shutdown
+            pass
 
 
 import atexit  # noqa: E402
 
-atexit.register(_drain_queue_at_exit)
+atexit.register(_shutdown_at_exit)
 
 __all__ = ["webgpu_backend", "webgpu"]

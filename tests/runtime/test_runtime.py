@@ -492,3 +492,16 @@ def test_concurrent_threads():
     for t in threads:
         t.join()
     assert not errors, errors[0]
+
+
+@pytest.mark.parametrize("body", [
+    "",  # device never used
+    "x = torch.ones(8, device='webgpu') * 2",  # live tensor, pending work
+    "import atexit; x = torch.ones(8, device='webgpu'); atexit.register(lambda: print((x + 1).sum().item()))",
+])
+def test_clean_exit(body):
+    """The device is destroyed at exit, with tensors possibly still alive."""
+    r = subprocess.run([sys.executable, "-c", f"import torch, torch_webgpu\n{body}"], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    if "atexit" in body:
+        assert r.stdout.strip() == "16.0"
