@@ -79,7 +79,12 @@ namespace torch_webgpu::ops
             return combinable(sum_like("nansum", ct, ct == CT::F32 ? "    return Acc(select(a.v + x, a.v, isnan_f(x)));" : "    return Acc(t_add(a.v, x));",
                                        "    return a.v;"));
         }
-        ReduceOp mean_op() { return sum_like("mean", CT::F32, "    return Acc(a.v + x);", "    return a.v / f32(n);"); }
+        ReduceOp mean_op(CT ct = CT::F32)
+        {
+            if (ct == CT::C64)
+                return sum_like("mean", ct, "    return Acc(a.v + x);", "    return a.v / f32(n);");
+            return sum_like("mean", CT::F32, "    return Acc(a.v + x);", "    return a.v / f32(n);");
+        }
 
         ReduceOp prod_op(CT ct)
         {
@@ -272,6 +277,9 @@ namespace torch_webgpu::ops
 
         bool reduce_ok(std::initializer_list<std::reference_wrapper<const Tensor>> ts) { return gpu_dtypes_ok(ts); }
 
+        // Reductions with a complex64 variant (sum, mean, prod).
+        bool reduce_ok_c(std::initializer_list<std::reference_wrapper<const Tensor>> ts) { return elementwise_dtypes_ok(ts); }
+
         // ------------------------------------------------------------- sum
         void sum_impl(const Tensor &self, at::OptionalIntArrayRef dim, const Tensor &out)
         {
@@ -282,7 +290,7 @@ namespace torch_webgpu::ops
         {
             Functional<at::meta::structured_sum_dim_IntList> op;
             op.meta(self, dim, keepdim, dtype);
-            if (!reduce_ok({self, op.outputs_[0]}))
+            if (!reduce_ok_c({self, op.outputs_[0]}))
                 return WEBGPU_FALLBACK(sum, dim_IntList)(self, dim, keepdim, dtype);
             sum_impl(self, dim, op.outputs_[0]);
             return std::move(op.outputs_[0]);
@@ -292,7 +300,7 @@ namespace torch_webgpu::ops
         {
             Out<at::meta::structured_sum_dim_IntList> op(out);
             op.meta(self, dim, keepdim, dtype);
-            if (!reduce_ok({self, out}))
+            if (!reduce_ok_c({self, out}))
                 return WEBGPU_FALLBACK(sum, IntList_out)(self, dim, keepdim, dtype, out);
             sum_impl(self, dim, op.maybe_get_output(0));
             op.finish();
@@ -316,9 +324,9 @@ namespace torch_webgpu::ops
         {
             Functional<at::meta::structured_mean_dim> op;
             op.meta(self, dim, keepdim, dtype);
-            if (!reduce_ok({self, op.outputs_[0]}))
+            if (!reduce_ok_c({self, op.outputs_[0]}))
                 return WEBGPU_FALLBACK(mean, dim)(self, dim, keepdim, dtype);
-            kernels::run_reduce(self, dims_of(dim), op.outputs_[0], Tensor(), mean_op());
+            kernels::run_reduce(self, dims_of(dim), op.outputs_[0], Tensor(), mean_op(wgsl::compute_type(op.outputs_[0].scalar_type())));
             return std::move(op.outputs_[0]);
         }
         Tensor &mean_out_fn(const Tensor &self, at::OptionalIntArrayRef dim, bool keepdim, std::optional<at::ScalarType> dtype,
@@ -326,9 +334,9 @@ namespace torch_webgpu::ops
         {
             Out<at::meta::structured_mean_dim> op(out);
             op.meta(self, dim, keepdim, dtype);
-            if (!reduce_ok({self, out}))
+            if (!reduce_ok_c({self, out}))
                 return WEBGPU_FALLBACK(mean, out)(self, dim, keepdim, dtype, out);
-            kernels::run_reduce(self, dims_of(dim), op.maybe_get_output(0), Tensor(), mean_op());
+            kernels::run_reduce(self, dims_of(dim), op.maybe_get_output(0), Tensor(), mean_op(wgsl::compute_type(out.scalar_type())));
             op.finish();
             return out;
         }
@@ -338,7 +346,7 @@ namespace torch_webgpu::ops
         {
             Functional<at::meta::structured_prod_dim_int> op;
             op.meta(self, dim, keepdim, dtype);
-            if (!reduce_ok({self, op.outputs_[0]}))
+            if (!reduce_ok_c({self, op.outputs_[0]}))
                 return WEBGPU_FALLBACK(prod, dim_int)(self, dim, keepdim, dtype);
             int64_t d[1] = {dim};
             kernels::run_reduce(self, d, op.outputs_[0], Tensor(), prod_op(wgsl::compute_type(op.outputs_[0].scalar_type())));
@@ -347,7 +355,7 @@ namespace torch_webgpu::ops
         Tensor prod_fn(const Tensor &self, std::optional<at::ScalarType> dtype)
         {
             auto out_dtype = dtype.value_or(at::isIntegralType(self.scalar_type(), true) ? at::kLong : self.scalar_type());
-            if (!gpu_dtypes_ok({self}) || !wgsl::is_compute_dtype(out_dtype))
+            if (!elementwise_dtypes_ok({self}) || !wgsl::is_elementwise_dtype(out_dtype))
                 return WEBGPU_FALLBACK0(prod)(self, dtype);
             Tensor out = at::empty({}, self.options().dtype(out_dtype));
             kernels::run_reduce(self, {}, out, Tensor(), prod_op(wgsl::compute_type(out_dtype)));
@@ -572,6 +580,8 @@ namespace torch_webgpu::ops
         {
             Out<at::meta::structured_linalg_vector_norm> op(out);
             op.meta(self, ord, dim, keepdim, dtype);
+            if (self.scalar_type() == at::kComplexFloat && is_webgpu(out) && out.scalar_type() == at::kFloat)
+                return at::linalg_vector_norm_out(out, at::abs(self), ord, dim, keepdim, at::kFloat);
             if (!reduce_ok({self, out}) || self.is_complex())
                 return WEBGPU_FALLBACK(linalg_vector_norm, out)(self, ord, dim, keepdim, dtype, out);
             kernels::run_reduce(self, dims_of(dim), op.maybe_get_output(0), Tensor(), norm_op(ord.toDouble()));
@@ -583,6 +593,8 @@ namespace torch_webgpu::ops
         {
             Functional<at::meta::structured_linalg_vector_norm> op;
             op.meta(self, ord, dim, keepdim, dtype);
+            if (self.scalar_type() == at::kComplexFloat && op.outputs_[0].scalar_type() == at::kFloat)
+                return at::linalg_vector_norm(at::abs(self), ord, dim, keepdim, at::kFloat);
             if (!reduce_ok({self, op.outputs_[0]}) || self.is_complex())
                 return WEBGPU_FALLBACK0(linalg_vector_norm)(self, ord, dim, keepdim, dtype);
             kernels::run_reduce(self, dims_of(dim), op.outputs_[0], Tensor(), norm_op(ord.toDouble()));

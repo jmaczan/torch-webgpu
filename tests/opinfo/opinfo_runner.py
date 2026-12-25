@@ -23,6 +23,7 @@ DEVICE = "webgpu"
 # dtype -> (atol, rtol). GPU math is f32; low precision dtypes round on store.
 TOLERANCES = {
     torch.float32: (1e-4, 1.3e-4),
+    torch.complex64: (1e-4, 1.3e-4),
     torch.float16: (1e-2, 1e-2),
     torch.bfloat16: (5e-2, 2e-2),
     # float64 runs on the CPU fallback; compiled graphs split fused ops

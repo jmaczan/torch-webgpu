@@ -40,14 +40,14 @@ namespace torch_webgpu::ops
 
     namespace
     {
-        // A dtype WebGPU hardware can't compute in (float64, complex), if
+        // A dtype WebGPU hardware can't compute in (float64, complex128, complex32), if
         // any tensor argument has one.
         std::optional<at::ScalarType> unsupported_dtype(const c10::OperatorHandle &op, const torch::jit::Stack *stack)
         {
             const auto n = op.schema().arguments().size();
             auto check = [](const at::Tensor &t) -> std::optional<at::ScalarType>
             {
-                if (t.defined() && (t.scalar_type() == at::kDouble || t.is_complex()))
+                if (t.defined() && (t.scalar_type() == at::kDouble || (t.is_complex() && t.scalar_type() != at::kComplexFloat)))
                     return t.scalar_type();
                 return std::nullopt;
             };

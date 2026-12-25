@@ -113,41 +113,41 @@ namespace torch_webgpu::ops
     namespace
     {
         // ----------------------------------------------------------- unary
-        WG_UNARY(sin, K("sin", {"sin_f(x0)"}))
-        WG_UNARY(cos, K("cos", {"cos_f(x0)"}))
-        WG_UNARY(tan, K("tan", {"tan_f(x0)"}))
-        WG_UNARY(asin, K("asin", {"asin_f(x0)"}))
-        WG_UNARY(acos, K("acos", {"acos(x0)"}))
-        WG_UNARY(atan, K("atan", {"atan(x0)"}))
-        WG_UNARY(sinh, K("sinh", {"sinh(x0)"}))
-        WG_UNARY(cosh, K("cosh", {"cosh(x0)"}))
-        WG_UNARY(tanh, K("tanh", {"tanh_f(x0)"}))
-        WG_UNARY(asinh, K("asinh", {"asinh(x0)"}))
-        WG_UNARY(acosh, K("acosh", {"acosh(x0)"}))
-        WG_UNARY(atanh, K("atanh", {"atanh(x0)"}))
-        WG_UNARY(exp, K("exp", {"exp(x0)"}))
-        WG_UNARY(exp2, K("exp2", {"exp2(x0)"}))
-        WG_UNARY(expm1, K("expm1", {"expm1_f(x0)"}))
-        WG_UNARY(log, K("log", {"log(x0)"}))
-        WG_UNARY(log2, K("log2", {"log2(x0)"}))
-        WG_UNARY(log10, K("log10", {"log2(x0) * 0.30102999566398120"}))
-        WG_UNARY(log1p, K("log1p", {"log1p_f(x0)"}))
-        WG_UNARY(sqrt, K("sqrt", {"sqrt(x0)"}))
-        WG_UNARY(rsqrt, K("rsqrt", {"inverseSqrt(x0)"}))
-        WG_UNARY(reciprocal, K("reciprocal", {"1.0 / x0"}))
-        WG_UNARY(sigmoid, K("sigmoid", {"sigmoid_f(x0)"}))
+        WG_UNARY(sin, K("sin", fc("sin_f(x0)", "c_sin(x0)")))
+        WG_UNARY(cos, K("cos", fc("cos_f(x0)", "c_cos(x0)")))
+        WG_UNARY(tan, K("tan", fc("tan_f(x0)", "c_tan(x0)")))
+        WG_UNARY(asin, K("asin", fc("asin_f(x0)", "c_asin(x0)")))
+        WG_UNARY(acos, K("acos", fc("acos(x0)", "c_acos(x0)")))
+        WG_UNARY(atan, K("atan", fc("atan(x0)", "c_atan(x0)")))
+        WG_UNARY(sinh, K("sinh", fc("sinh(x0)", "c_sinh(x0)")))
+        WG_UNARY(cosh, K("cosh", fc("cosh(x0)", "c_cosh(x0)")))
+        WG_UNARY(tanh, K("tanh", fc("tanh_f(x0)", "c_tanh(x0)")))
+        WG_UNARY(asinh, K("asinh", fc("asinh(x0)", "c_asinh(x0)")))
+        WG_UNARY(acosh, K("acosh", fc("acosh(x0)", "c_acosh(x0)")))
+        WG_UNARY(atanh, K("atanh", fc("atanh(x0)", "c_atanh(x0)")))
+        WG_UNARY(exp, K("exp", fc("exp(x0)", "c_exp(x0)")))
+        WG_UNARY(exp2, K("exp2", fc("exp2(x0)", "c_exp(x0 * 0.6931471805599453)")))
+        WG_UNARY(expm1, K("expm1", fc("expm1_f(x0)", "c_expm1(x0)")))
+        WG_UNARY(log, K("log", fc("log(x0)", "c_log(x0)")))
+        WG_UNARY(log2, K("log2", fc("log2(x0)", "c_log(x0) * 1.4426950408889634")))
+        WG_UNARY(log10, K("log10", fc("log2(x0) * 0.30102999566398120", "c_log(x0) * 0.4342944819032518")))
+        WG_UNARY(log1p, K("log1p", fc("log1p_f(x0)", "c_log1p(x0)")))
+        WG_UNARY(sqrt, K("sqrt", fc("sqrt(x0)", "c_sqrt(x0)")))
+        WG_UNARY(rsqrt, K("rsqrt", fc("inverseSqrt(x0)", "c_recip(c_sqrt(x0))")))
+        WG_UNARY(reciprocal, K("reciprocal", fc("1.0 / x0", "c_recip(x0)")))
+        WG_UNARY(sigmoid, K("sigmoid", fc("sigmoid_f(x0)", "c_sigmoid(x0)")))
         WG_UNARY(erf, K("erf", {"erf_f(x0)"}))
         WG_UNARY(erfc, K("erfc", {"erfc_f(x0)"}))
         WG_UNARY(erfinv, K("erfinv", {"erfinv_f(x0)"}))
         WG_UNARY(sinc, K("sinc", {"select(sin_f(3.14159265358979 * x0) / (3.14159265358979 * x0), 1.0, x0 == 0.0)"}))
-        WG_UNARY(neg, K("neg", {"-x0", "-x0", nullptr, "i64_neg(x0)"}))
+        WG_UNARY(neg, K("neg", {"-x0", "-x0", nullptr, "i64_neg(x0)", "-x0"}))
         WG_UNARY(floor, K("floor", {"floor(x0)", "x0", "x0", "x0"}))
         WG_UNARY(ceil, K("ceil", {"ceil(x0)", "x0", "x0", "x0"}))
         WG_UNARY(trunc, K("trunc", {"trunc(x0)", "x0", "x0", "x0"}))
         WG_UNARY(round, K("round", {"round(x0)", "x0", "x0", "x0"}))
         WG_UNARY(frac, K("frac", {"x0 - trunc(x0)"}))
         WG_UNARY(sign, K("sign", {"select(sign(x0), 0.0, isnan_f(x0))", "sign(x0)", "x0", "i64_sign(x0)"}))
-        WG_UNARY(sgn, K("sgn", {"select(sign(x0), 0.0, isnan_f(x0))", "sign(x0)", "x0", "i64_sign(x0)"}))
+        WG_UNARY(sgn, K("sgn", {"select(sign(x0), 0.0, isnan_f(x0))", "sign(x0)", "x0", "i64_sign(x0)", "c_sgn(x0)"}))
         WG_UNARY(bitwise_not, K("bitwise_not", {nullptr, "~x0", "!x0", "~x0"}))
         WG_UNARY(silu, K("silu", {"x0 / (1.0 + exp(-x0))"}))
         WG_UNARY(mish, K("mish", {"x0 * tanh_f(select(log1p_f(exp(x0)), x0, x0 > 20.0))"}))
@@ -207,11 +207,11 @@ namespace torch_webgpu::ops
         {
             const bool unit = !alpha.isComplex() && alpha.toDouble() == 1.0;
             if (subtract)
-                return unit ? run(it, name, {"x0 - x1", "x0 - x1", nullptr, "i64_sub(x0, x1)"})
-                            : run(it, name, {"x0 - s0 * x1", "x0 - s0 * x1", nullptr, "i64_sub(x0, i64_mul(s0, x1))"},
+                return unit ? run(it, name, {"x0 - x1", "x0 - x1", nullptr, "i64_sub(x0, x1)", "x0 - x1"})
+                            : run(it, name, {"x0 - s0 * x1", "x0 - s0 * x1", nullptr, "i64_sub(x0, i64_mul(s0, x1))", "x0 - c_mul(s0, x1)"},
                                   Opts{.scalars = {alpha}});
-            return unit ? run(it, name, {"x0 + x1", "x0 + x1", "x0 || x1", "i64_add(x0, x1)"})
-                        : run(it, name, {"x0 + s0 * x1", "x0 + s0 * x1", "x0 || (s0 && x1)", "i64_add(x0, i64_mul(s0, x1))"},
+            return unit ? run(it, name, {"x0 + x1", "x0 + x1", "x0 || x1", "i64_add(x0, x1)", "x0 + x1"})
+                        : run(it, name, {"x0 + s0 * x1", "x0 + s0 * x1", "x0 || (s0 && x1)", "i64_add(x0, i64_mul(s0, x1))", "x0 + c_mul(s0, x1)"},
                               Opts{.scalars = {alpha}});
         }
         WG_OP3(add, structured_add_Tensor, [&](TensorIteratorBase &it) { return add_kernel(it, alpha, "add", false); },
@@ -220,15 +220,15 @@ namespace torch_webgpu::ops
         WG_OP3(sub, structured_sub_Tensor, [&](TensorIteratorBase &it) { return add_kernel(it, alpha, "sub", true); },
                P2(const Tensor &, other, const Scalar &, alpha), A2(other, alpha), WEBGPU_FALLBACK(sub, Tensor),
                WEBGPU_FALLBACK(sub, out), WEBGPU_FALLBACK(sub_, Tensor))
-        WG_OP3(mul, structured_mul_Tensor, K("mul", {"x0 * x1", "x0 * x1", "x0 && x1", "i64_mul(x0, x1)"}), P1(const Tensor &, other),
+        WG_OP3(mul, structured_mul_Tensor, K("mul", {"x0 * x1", "x0 * x1", "x0 && x1", "i64_mul(x0, x1)", "c_mul(x0, x1)"}), P1(const Tensor &, other),
                A1(other), WEBGPU_FALLBACK(mul, Tensor), WEBGPU_FALLBACK(mul, out), WEBGPU_FALLBACK(mul_, Tensor))
-        WG_OP3(div, structured_div_Tensor, K("div", {"x0 / x1"}), P1(const Tensor &, other), A1(other),
+        WG_OP3(div, structured_div_Tensor, K("div", fc("x0 / x1", "c_div(x0, x1)")), P1(const Tensor &, other), A1(other),
                WEBGPU_FALLBACK(div, Tensor), WEBGPU_FALLBACK(div, out), WEBGPU_FALLBACK(div_, Tensor))
 
         bool div_mode_kernel(TensorIteratorBase &it, std::optional<c10::string_view> mode)
         {
             if (!mode.has_value())
-                return run(it, "div", {"x0 / x1"});
+                return run(it, "div", fc("x0 / x1", "c_div(x0, x1)"));
             if (*mode == "trunc")
                 return run(it, "div_trunc", {"trunc(x0 / x1)", "select(x0 / x1, 0, x1 == 0)", nullptr, "i64_div_trunc(x0, x1)"});
             if (*mode == "floor")
@@ -273,7 +273,7 @@ namespace torch_webgpu::ops
         WG_OP3(fmod, structured_fmod_Tensor, K("fmod", {"fmod_f(x0, x1)", "select(x0 % x1, 0, x1 == 0)", nullptr, "i64_rem_trunc(x0, x1)"}),
                P1(const Tensor &, other), A1(other), WEBGPU_FALLBACK(fmod, Tensor), WEBGPU_FALLBACK(fmod, Tensor_out),
                WEBGPU_FALLBACK(fmod_, Tensor))
-        WG_OP3(pow_tt, structured_pow_Tensor_Tensor, K("pow", {"pow_f(x0, x1)", "ipow(x0, x1)", nullptr, "i64_pow(x0, x1)"}),
+        WG_OP3(pow_tt, structured_pow_Tensor_Tensor, K("pow", {"pow_f(x0, x1)", "ipow(x0, x1)", nullptr, "i64_pow(x0, x1)", "c_pow(x0, x1)"}),
                P1(const Tensor &, exponent), A1(exponent), WEBGPU_FALLBACK(pow, Tensor_Tensor),
                WEBGPU_FALLBACK(pow, Tensor_Tensor_out), WEBGPU_FALLBACK(pow_, Tensor))
 
@@ -295,7 +295,7 @@ namespace torch_webgpu::ops
                 if (v == -2.0)
                     return run(it, "pow_m2", {"1.0 / (x0 * x0)"});
             }
-            return run(it, "pow_s", {"pow_f(x0, s0)", "ipow(x0, s0)", nullptr, "i64_pow(x0, s0)"}, Opts{.scalars = {e}});
+            return run(it, "pow_s", {"pow_f(x0, s0)", "ipow(x0, s0)", nullptr, "i64_pow(x0, s0)", "c_pow(x0, s0)"}, Opts{.scalars = {e}});
         }
         WG_OP3(pow_ts, structured_pow_Tensor_Scalar, [&](TensorIteratorBase &it) { return pow_scalar_kernel(it, exponent); },
                P1(const Scalar &, exponent), A1(exponent), WEBGPU_FALLBACK(pow, Tensor_Scalar),
@@ -327,19 +327,19 @@ namespace torch_webgpu::ops
 
         // ------------------------------------------------------ comparisons
         const Opts kCmp{.out_ct = CT::Bool};
-#define WG_CMP(NAME, EXPR_F, EXPR_I, EXPR_B, EXPR_L)                                                       \
-    WG_OP3(NAME##_t, structured_##NAME##_Tensor, K(#NAME, {EXPR_F, EXPR_I, EXPR_B, EXPR_L}, kCmp),            \
+#define WG_CMP(NAME, EXPR_F, EXPR_I, EXPR_B, EXPR_L, EXPR_C)                                                  \
+    WG_OP3(NAME##_t, structured_##NAME##_Tensor, K(#NAME, {EXPR_F, EXPR_I, EXPR_B, EXPR_L, EXPR_C}, kCmp),            \
            P1(const Tensor &, other), A1(other), WEBGPU_FALLBACK(NAME, Tensor), WEBGPU_FALLBACK(NAME, Tensor_out), \
            WEBGPU_FALLBACK(NAME##_, Tensor))                                                                  \
-    WG_OP3(NAME##_s, structured_##NAME##_Scalar, K(#NAME, {EXPR_F, EXPR_I, EXPR_B, EXPR_L}, kCmp),            \
+    WG_OP3(NAME##_s, structured_##NAME##_Scalar, K(#NAME, {EXPR_F, EXPR_I, EXPR_B, EXPR_L, EXPR_C}, kCmp),            \
            P1(const Scalar &, other), A1(other), WEBGPU_FALLBACK(NAME, Scalar), WEBGPU_FALLBACK(NAME, Scalar_out), \
            WEBGPU_FALLBACK(NAME##_, Scalar))
-        WG_CMP(eq, "x0 == x1", "x0 == x1", "x0 == x1", "i64_eq(x0, x1)")
-        WG_CMP(ne, "ne_f(x0, x1)", "x0 != x1", "x0 != x1", "!i64_eq(x0, x1)")
-        WG_CMP(lt, "x0 < x1", "x0 < x1", "!x0 && x1", "i64_lt(x0, x1)")
-        WG_CMP(le, "x0 <= x1", "x0 <= x1", "!x0 || x1", "i64_le(x0, x1)")
-        WG_CMP(gt, "x0 > x1", "x0 > x1", "x0 && !x1", "i64_gt(x0, x1)")
-        WG_CMP(ge, "x0 >= x1", "x0 >= x1", "x0 || !x1", "i64_ge(x0, x1)")
+        WG_CMP(eq, "x0 == x1", "x0 == x1", "x0 == x1", "i64_eq(x0, x1)", "c_eq(x0, x1)")
+        WG_CMP(ne, "ne_f(x0, x1)", "x0 != x1", "x0 != x1", "!i64_eq(x0, x1)", "!c_eq(x0, x1)")
+        WG_CMP(lt, "x0 < x1", "x0 < x1", "!x0 && x1", "i64_lt(x0, x1)", nullptr)
+        WG_CMP(le, "x0 <= x1", "x0 <= x1", "!x0 || x1", "i64_le(x0, x1)", nullptr)
+        WG_CMP(gt, "x0 > x1", "x0 > x1", "x0 && !x1", "i64_gt(x0, x1)", nullptr)
+        WG_CMP(ge, "x0 >= x1", "x0 >= x1", "x0 || !x1", "i64_ge(x0, x1)", nullptr)
 
         // ---------------------------------------------------------- clamp
         // Inputs: x0 = self, then the optional bounds in order.
@@ -402,18 +402,18 @@ namespace torch_webgpu::ops
                WEBGPU_FALLBACK(clamp_max_, Tensor))
 
         // ------------------------------------------------------- ternary ops
-        WG_OP3(addcmul, structured_addcmul, K("addcmul", {"x0 + s0 * x1 * x2", "x0 + s0 * x1 * x2", nullptr, "i64_add(x0, i64_mul(s0, i64_mul(x1, x2)))"}, Opts{.scalars = {value}}),
+        WG_OP3(addcmul, structured_addcmul, K("addcmul", {"x0 + s0 * x1 * x2", "x0 + s0 * x1 * x2", nullptr, "i64_add(x0, i64_mul(s0, i64_mul(x1, x2)))", "x0 + c_mul(s0, c_mul(x1, x2))"}, Opts{.scalars = {value}}),
                P3(const Tensor &, tensor1, const Tensor &, tensor2, const Scalar &, value), A3(tensor1, tensor2, value),
                WEBGPU_FALLBACK0(addcmul), WEBGPU_FALLBACK(addcmul, out), WEBGPU_FALLBACK0(addcmul_))
-        WG_OP3(addcdiv, structured_addcdiv, K("addcdiv", {"x0 + s0 * x1 / x2"}, Opts{.scalars = {value}}),
+        WG_OP3(addcdiv, structured_addcdiv, K("addcdiv", fc("x0 + s0 * x1 / x2", "x0 + c_mul(s0, c_div(x1, x2))"), Opts{.scalars = {value}}),
                P3(const Tensor &, tensor1, const Tensor &, tensor2, const Scalar &, value), A3(tensor1, tensor2, value),
                WEBGPU_FALLBACK0(addcdiv), WEBGPU_FALLBACK(addcdiv, out), WEBGPU_FALLBACK0(addcdiv_))
         WG_OP3(lerp_s, structured_lerp_Scalar,
-               K("lerp_s", {"select(x1 - (x1 - x0) * (1.0 - s0), x0 + s0 * (x1 - x0), abs(s0) < 0.5)"}, Opts{.scalars = {weight}}),
+               K("lerp_s", fc("select(x1 - (x1 - x0) * (1.0 - s0), x0 + s0 * (x1 - x0), abs(s0) < 0.5)", "select(x1 - c_mul(x1 - x0, vec2<f32>(1.0, 0.0) - s0), x0 + c_mul(s0, x1 - x0), c_abs(s0) < 0.5)"), Opts{.scalars = {weight}}),
                P2(const Tensor &, end, const Scalar &, weight), A2(end, weight), WEBGPU_FALLBACK(lerp, Scalar),
                WEBGPU_FALLBACK(lerp, Scalar_out), WEBGPU_FALLBACK(lerp_, Scalar))
         WG_OP3(lerp_t, structured_lerp_Tensor,
-               K("lerp_t", {"select(x1 - (x1 - x0) * (1.0 - x2), x0 + x2 * (x1 - x0), abs(x2) < 0.5)"}),
+               K("lerp_t", fc("select(x1 - (x1 - x0) * (1.0 - x2), x0 + x2 * (x1 - x0), abs(x2) < 0.5)", "select(x1 - c_mul(x1 - x0, vec2<f32>(1.0, 0.0) - x2), x0 + c_mul(x2, x1 - x0), c_abs(x2) < 0.5)")),
                P2(const Tensor &, end, const Tensor &, weight), A2(end, weight), WEBGPU_FALLBACK(lerp, Tensor),
                WEBGPU_FALLBACK(lerp, Tensor_out), WEBGPU_FALLBACK(lerp_, Tensor))
 
@@ -509,6 +509,12 @@ namespace torch_webgpu::ops
         // abs: unary_op TensorIterator, keeps dtype.
         Tensor &abs_out_fn(const Tensor &self, Tensor &out)
         {
+            if (self.scalar_type() == at::kComplexFloat && is_webgpu(out) && out.scalar_type() == at::kFloat)
+            {
+                auto it = at::TensorIteratorConfig().check_all_same_dtype(false).add_output(out).add_const_input(self).build();
+                run(it, "abs", {.c = "c_abs(x0)"}, Opts{.out_ct = CT::F32, .in_ct = CT::C64});
+                return out;
+            }
             if (!gpu_dtypes_ok({self, out}))
                 return WEBGPU_FALLBACK(abs, out)(self, out);
             auto it = at::TensorIterator::unary_op(out, self);
@@ -517,7 +523,7 @@ namespace torch_webgpu::ops
         }
         Tensor abs_fn(const Tensor &self)
         {
-            Tensor out = at::empty({0}, self.options());
+            Tensor out = at::empty({0}, self.options().dtype(c10::toRealValueType(self.scalar_type())));
             return abs_out_fn(self, out);
         }
         Tensor &abs_inplace_fn(Tensor &self) { return abs_out_fn(self, self); }
@@ -610,7 +616,7 @@ namespace torch_webgpu::ops
         // where(condition, self, other)
         Tensor &where_out_fn(const Tensor &cond, const Tensor &self, const Tensor &other, Tensor &out)
         {
-            if (!gpu_dtypes_ok({cond, self, other, out}))
+            if (!elementwise_dtypes_ok({cond, self, other, out}))
                 return WEBGPU_FALLBACK(where, self_out)(cond, self, other, out);
             auto result_type = at::result_type(self, other);
             TORCH_CHECK(out.scalar_type() == result_type, "Expected out type to be ", result_type, " but got ",
@@ -624,7 +630,7 @@ namespace torch_webgpu::ops
                           .add_const_input(other)
                           .build();
             CT ct = wgsl::compute_type(result_type);
-            TORCH_CHECK(run(it, "where", {"select(x2, x1, x0)", "select(x2, x1, x0)", "select(x2, x1, x0)", "select(x2, x1, x0)"},
+            TORCH_CHECK(run(it, "where", {"select(x2, x1, x0)", "select(x2, x1, x0)", "select(x2, x1, x0)", "select(x2, x1, x0)", "select(x2, x1, x0)"},
                 Opts{.input_cts = {CT::Bool, ct, ct}, .in_ct = ct}), "torch_webgpu: kernel variant missing for this dtype");
             return out;
         }
@@ -640,7 +646,7 @@ namespace torch_webgpu::ops
         // masked_fill_(self, mask, value)
         Tensor &masked_fill_scalar_fn(Tensor &self, const Tensor &mask, const Scalar &value)
         {
-            if (!gpu_dtypes_ok({self, mask}))
+            if (!elementwise_dtypes_ok({self, mask}))
                 return WEBGPU_FALLBACK(masked_fill_, Scalar)(self, mask, value);
             TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_fill_ only supports boolean masks, but got mask with dtype ",
                         mask.scalar_type());
@@ -655,7 +661,7 @@ namespace torch_webgpu::ops
                           .add_const_input(mask)
                           .build();
             CT ct = wgsl::compute_type(self.scalar_type());
-            TORCH_CHECK(run(it, "masked_fill", {"select(x0, s0, x1)", "select(x0, s0, x1)", "select(x0, s0, x1)", "select(x0, s0, x1)"},
+            TORCH_CHECK(run(it, "masked_fill", {"select(x0, s0, x1)", "select(x0, s0, x1)", "select(x0, s0, x1)", "select(x0, s0, x1)", "select(x0, s0, x1)"},
                 Opts{.scalars = {value}, .input_cts = {ct, CT::Bool}, .in_ct = ct}), "torch_webgpu: kernel variant missing for this dtype");
             return self;
         }
@@ -665,7 +671,7 @@ namespace torch_webgpu::ops
                         value.dim(), " dimension(s).");
             if (!is_webgpu(value))
                 return masked_fill_scalar_fn(self, mask, value.item());
-            if (!gpu_dtypes_ok({self, mask, value}))
+            if (!elementwise_dtypes_ok({self, mask, value}))
                 return WEBGPU_FALLBACK(masked_fill_, Tensor)(self, mask, value);
             if (self.numel() == 0)
                 return self;
@@ -680,7 +686,7 @@ namespace torch_webgpu::ops
                           .add_const_input(v)
                           .build();
             CT ct = wgsl::compute_type(self.scalar_type());
-            TORCH_CHECK(run(it, "masked_fill_t", {"select(x0, x2, x1)", "select(x0, x2, x1)", "select(x0, x2, x1)", "select(x0, x2, x1)"},
+            TORCH_CHECK(run(it, "masked_fill_t", {"select(x0, x2, x1)", "select(x0, x2, x1)", "select(x0, x2, x1)", "select(x0, x2, x1)", "select(x0, x2, x1)"},
                 Opts{.input_cts = {ct, CT::Bool, ct}, .in_ct = ct}), "torch_webgpu: kernel variant missing for this dtype");
             return self;
         }
@@ -770,6 +776,8 @@ namespace torch_webgpu::ops
         // isnan: bool output
         Tensor isnan_fn(const Tensor &self)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+                return self.ne(self);
             if (!gpu_dtypes_ok({self}))
                 return WEBGPU_FALLBACK0(isnan)(self);
             Tensor out = at::empty(self.sizes(), self.options().dtype(at::kBool));

@@ -56,6 +56,15 @@ namespace torch_webgpu::ops
         return true;
     }
 
+    // Same, also accepting complex64 (kernels with a complex variant).
+    inline bool elementwise_dtypes_ok(std::initializer_list<std::reference_wrapper<const at::Tensor>> ts)
+    {
+        for (const at::Tensor &t : ts)
+            if (is_webgpu(t) && !wgsl::is_elementwise_dtype(t.scalar_type()))
+                return false;
+        return true;
+    }
+
     inline at::Tensor empty_webgpu(at::IntArrayRef sizes, const at::TensorOptions &options)
     {
         return at::empty(sizes, options.device(c10::DeviceType::PrivateUse1));

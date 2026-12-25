@@ -128,6 +128,13 @@ fn randn(idx: u32, seed_lo: u32, seed_hi: u32, off_lo: u32, off_hi: u32) -> f32 
 
         Tensor &normal_fn(Tensor &self, double mean, double std, std::optional<at::Generator> gen)
         {
+            if (self.scalar_type() == at::kComplexFloat && mean == 0.0)
+            {
+                // Real and imaginary parts share the variance.
+                Tensor r = at::view_as_real(self);
+                normal_fn(r, 0.0, std / std::sqrt(2.0), gen);
+                return self;
+            }
             if (!rng_dtype_ok(self) || !self.is_floating_point())
                 return WEBGPU_FALLBACK0(normal_)(self, mean, std, gen);
             TORCH_CHECK(std >= 0.0, "normal expects std >= 0.0, but found std ", std);

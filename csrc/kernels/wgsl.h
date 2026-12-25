@@ -14,8 +14,9 @@
 //   int16           1/2 word    i32
 //   int8 / uint8    1/4 word    i32
 //   bool            1/4 word    bool
+//   complex64       2 words     vec2<f32>  (elementwise, reductions, matmul, FFT)
 //
-// Everything else (float64, complex, uint16/32/64, float8) can be stored and
+// Everything else (float64, complex32 / 128, uint16/32/64, float8) can be stored and
 // copied bit-exactly (see raw_* helpers) but is computed on the CPU fallback.
 //
 // int64 is exact: kernels that have no 64-bit implementation fall back to
@@ -34,10 +35,14 @@ namespace torch_webgpu::wgsl
         I32,
         Bool,
         I64,
+        C64, // vec2<f32>(re, im)
     };
 
     // True if kernels can compute on this dtype on the GPU.
     bool is_compute_dtype(c10::ScalarType t);
+    // Also complex64: elementwise kernels, reductions, copies and FFTs. Kernels
+    // written for real types check is_compute_dtype.
+    inline bool is_elementwise_dtype(c10::ScalarType t) { return is_compute_dtype(t) || t == c10::ScalarType::ComplexFloat; }
     // True if the dtype can at least be stored and copied bit-exactly.
     bool is_storage_dtype(c10::ScalarType t);
 

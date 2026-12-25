@@ -52,6 +52,8 @@ namespace torch_webgpu::wgsl
             return CT::I64;
         case ScalarType::Bool:
             return CT::Bool;
+        case ScalarType::ComplexFloat:
+            return CT::C64;
         default:
             TORCH_CHECK(false, "torch_webgpu: dtype ", t, " is not supported by GPU kernels");
         }
@@ -69,6 +71,8 @@ namespace torch_webgpu::wgsl
             return "bool";
         case CT::I64:
             return "i64";
+        case CT::C64:
+            return "vec2<f32>";
         }
         return "?";
     }
@@ -295,6 +299,9 @@ fn i64_from_f32(v: f32) -> i64 {
         case ScalarType::Long:
             body = "return i64(" + word(var, "i * 2u", atomic) + ", " + word(var, "i * 2u + 1u", atomic) + ");";
             break;
+        case ScalarType::ComplexFloat:
+            body = "return bitcast<vec2<f32>>(vec2<u32>(" + word(var, "i * 2u", atomic) + ", " + word(var, "i * 2u + 1u", atomic) + "));";
+            break;
         case ScalarType::Short:
             body = "return bitcast<i32>(((" + word(var, "i >> 1u", atomic) + " >> ((i & 1u) * 16u)) & 0xffffu) << 16u) >> 16u;";
             break;
@@ -327,6 +334,9 @@ fn i64_from_f32(v: f32) -> i64 {
             break;
         case ScalarType::Long:
             body = full_store(var, "i * 2u", "v.x", false) + full_store(var, "i * 2u + 1u", "v.y", false);
+            break;
+        case ScalarType::ComplexFloat:
+            body = full_store(var, "i * 2u", "bitcast<u32>(v.x)", false) + full_store(var, "i * 2u + 1u", "bitcast<u32>(v.y)", false);
             break;
         case ScalarType::Half:
             body = subword_store(var, 2, "f32_to_f16_bits(v)");
@@ -423,6 +433,14 @@ fn i64_from_f32(v: f32) -> i64 {
     {
         if (from == to)
             return expr;
+        if (from == CT::C64)
+        {
+            if (to == CT::Bool)
+                return "any((bitcast<vec2<u32>>(" + expr + ") & vec2<u32>(0x7fffffffu)) != vec2<u32>(0u))";
+            return convert("(" + expr + ").x", CT::F32, to); // drops the imaginary part
+        }
+        if (to == CT::C64)
+            return "vec2<f32>(" + convert(expr, from, CT::F32) + ", 0.0)";
         if (from == CT::I64)
         {
             switch (to)
@@ -453,6 +471,8 @@ fn i64_from_f32(v: f32) -> i64 {
             if (from == CT::Bool)
                 return "select(i64(0u, 0u), i64(1u, 0u), " + expr + ")";
             return "i64_from_i32(" + expr + ")";
+        case CT::C64:
+            break;
         }
         return expr;
     }
@@ -468,7 +488,8 @@ fn i64_from_f32(v: f32) -> i64 {
         case CT::Bool:
             return "(" + w + " != 0u)";
         case CT::I64:
-            TORCH_CHECK(false, "scalar_from_word: use scalar_slot_expr for int64");
+        case CT::C64:
+            TORCH_CHECK(false, "scalar_from_word: use scalar_slot_expr for 64-bit types");
         }
         return w;
     }
@@ -484,6 +505,14 @@ fn i64_from_f32(v: f32) -> i64 {
                       : s.isBoolean() ? (s.toBool() ? 1.0f : 0.0f)
                                       : static_cast<float>(s.toDouble());
             std::memcpy(&out[0], &f, 4);
+            break;
+        }
+        case CT::C64:
+        {
+            const auto z = s.toComplexDouble();
+            const float re = static_cast<float>(z.real()), im = static_cast<float>(z.imag());
+            std::memcpy(&out[0], &re, 4);
+            std::memcpy(&out[1], &im, 4);
             break;
         }
         case CT::I32:
@@ -513,6 +542,8 @@ fn i64_from_f32(v: f32) -> i64 {
         { return array + "[" + std::to_string(w / 4) + "][" + std::to_string(w % 4) + "]"; };
         if (ct == CT::I64)
             return "i64(" + word(2 * slot) + ", " + word(2 * slot + 1) + ")";
+        if (ct == CT::C64)
+            return "bitcast<vec2<f32>>(vec2<u32>(" + word(2 * slot) + ", " + word(2 * slot + 1) + "))";
         return scalar_from_word(word(2 * slot), ct);
     }
 
@@ -543,6 +574,12 @@ fn i64_from_f32(v: f32) -> i64 {
             s += fn("t_add", ab, t, "i64_add(a, b)") + fn("t_sub", ab, t, "i64_sub(a, b)") + fn("t_mul", ab, t, "i64_mul(a, b)");
             s += fn("t_max", ab, t, "i64_max(a, b)") + fn("t_min", ab, t, "i64_min(a, b)");
             s += fn("t_lt", ab, "bool", "i64_lt(a, b)") + fn("t_eq", ab, "bool", "i64_eq(a, b)");
+            break;
+        case CT::C64: // no ordering
+            s += fn("t_zero", "", t, "vec2<f32>(0.0, 0.0)") + fn("t_one", "", t, "vec2<f32>(1.0, 0.0)");
+            s += fn("t_add", ab, t, "a + b") + fn("t_sub", ab, t, "a - b");
+            s += fn("t_mul", ab, t, "vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x)");
+            s += fn("t_eq", ab, "bool", "a.x == b.x && a.y == b.y");
             break;
         case CT::Bool:
             s += fn("t_zero", "", t, "false") + fn("t_one", "", t, "true");

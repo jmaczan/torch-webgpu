@@ -208,7 +208,7 @@ namespace torch_webgpu::ops
                 op.name = "copy_raw";
                 op.raw_copy = true;
             }
-            else if (wgsl::is_compute_dtype(src.scalar_type()) && wgsl::is_compute_dtype(dst.scalar_type()))
+            else if (wgsl::is_elementwise_dtype(src.scalar_type()) && wgsl::is_elementwise_dtype(dst.scalar_type()))
             {
                 op.name = "copy_cast";
                 op.in_ct = wgsl::compute_type(src.scalar_type());
@@ -280,8 +280,8 @@ namespace torch_webgpu::ops
         at::Tensor copy_from(const at::Tensor &src, const at::Tensor &dst, bool non_blocking);
 
         // Lazy conj/neg views (complex conj(), _neg_view): our kernels copy
-        // raw bits, so resolve the math bits on the CPU, where the arithmetic
-        // for these (complex) dtypes lives.
+        // raw bits, so resolve the math bits with an elementwise kernel, or on
+        // the CPU for host copies and dtypes without kernels.
         bool resolve_math_bits(const at::Tensor &src, const at::Tensor &dst)
         {
             if (src.is_conj() == dst.is_conj() && src.is_neg() == dst.is_neg())
@@ -291,6 +291,31 @@ namespace torch_webgpu::ops
                 raw = raw.conj(); // clears the bit, same data
             if (raw.is_neg())
                 raw = raw._neg_view();
+            if (is_webgpu(src) && is_webgpu(dst) && wgsl::is_elementwise_dtype(src.scalar_type()) &&
+                wgsl::is_elementwise_dtype(dst.scalar_type()))
+            {
+                at::Tensor out = dst;
+                if (out.is_conj())
+                    out = out.conj();
+                if (out.is_neg())
+                    out = out._neg_view();
+                const bool conj = src.is_conj() != dst.is_conj(), neg = src.is_neg() != dst.is_neg();
+                auto iter = at::TensorIteratorConfig()
+                                .add_output(out)
+                                .add_const_input(raw)
+                                .resize_outputs(false)
+                                .check_all_same_dtype(false)
+                                .build();
+                ElementwiseOp op;
+                op.name = "copy_conj";
+                op.in_ct = op.out_ct = wgsl::compute_type(src.scalar_type());
+                op.code = op.in_ct == CT::I64 ? "i64_neg(x0)"
+                          : !conj             ? "-x0"
+                          : neg               ? "vec2<f32>(-x0.x, x0.y)"
+                                              : "vec2<f32>(x0.x, -x0.y)";
+                kernels::run_elementwise(iter, op);
+                return true;
+            }
             at::Tensor host = at::empty(raw.sizes(), raw.options().device(at::kCPU));
             copy_from(raw, host, false);
             if (src.is_conj())
@@ -348,7 +373,7 @@ namespace torch_webgpu::ops
             }
             else
             {
-                TORCH_CHECK(false, "torch_webgpu: _copy_from called without a webgpu tensor");
+                dst.copy_(src); // e.g. the CPU fallback resolving lazy conjugates
             }
             return dst;
         }

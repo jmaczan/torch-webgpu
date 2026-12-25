@@ -219,7 +219,7 @@ namespace torch_webgpu::ops
             for (int64_t d = 0; d < self.dim(); ++d)
                 if (d != dim)
                     reduce_dims.push_back(d);
-            Tensor norm = at::linalg_vector_norm(self, p, reduce_dims, /*keepdim=*/true, at::kFloat);
+            Tensor norm = at::linalg_vector_norm(self.is_complex() ? at::abs(self) : self, p, reduce_dims, /*keepdim=*/true, at::kFloat);
             const double mx = maxnorm.toDouble();
             Tensor factor = at::where(norm > mx, mx / (norm + 1e-7), at::ones_like(norm));
             at::mul_out(const_cast<Tensor &>(out), self, factor.to(self.scalar_type()));
@@ -446,7 +446,6 @@ namespace torch_webgpu::ops
         m.impl("nonzero_static.out", TORCH_FN(nonzero_static_out_fn));
         m.impl("repeat_interleave.Tensor", TORCH_FN(repeat_interleave_fn));
         m.impl("trace", TORCH_FN(trace_fn));
-        m.impl("vdot", TORCH_FN(at::native::vdot));
         m.impl("channel_shuffle", TORCH_FN(at::native::channel_shuffle));
         m.impl("addbmm", TORCH_FN(addbmm_fn));
         m.impl("addbmm.out", TORCH_FN(addbmm_out_fn));

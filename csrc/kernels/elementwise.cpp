@@ -1,6 +1,7 @@
 #include "kernels/elementwise.h"
 
 #include "core/kernel.h"
+#include "kernels/complex.h"
 #include "kernels/iter_layout.h"
 #include "kernels/math.h"
 #include "kernels/special.h"
@@ -71,7 +72,14 @@ namespace torch_webgpu::kernels
                                           : wgsl::load_fn("ld" + kk, var, o.dtype, L.atomic(k)));
                 }
                 if (op.math)
+                {
                     s << math_wgsl();
+                    bool c64 = op.in_ct == CT::C64 || op.out_ct == CT::C64;
+                    for (auto &c : op.input_cts)
+                        c64 = c64 || (c && *c == CT::C64);
+                    if (c64)
+                        s << complex_wgsl();
+                }
                 if (!op.special.empty())
                     s << special_wgsl(op.special);
                 if (op.static_helpers)
@@ -148,7 +156,7 @@ namespace torch_webgpu::kernels
 
     uint32_t scalar_word(const c10::Scalar &s, CT ct)
     {
-        TORCH_INTERNAL_ASSERT(ct != CT::I64, "scalar_word: int64 scalars need two words");
+        TORCH_INTERNAL_ASSERT(ct != CT::I64 && ct != CT::C64, "scalar_word: 64-bit scalars need two words");
         uint32_t w[2];
         wgsl::encode_scalar(s, ct, w);
         return w[0];

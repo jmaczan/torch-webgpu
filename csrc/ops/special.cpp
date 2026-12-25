@@ -196,11 +196,53 @@ namespace torch_webgpu::ops
             return {mantissa, exponent};
         }
 
+        // --------------------------------------------- complex construction
+        Tensor &complex_to_real(const Tensor &self, Tensor &out, const char *name, const char *code)
+        {
+            auto it = at::TensorIteratorConfig().check_all_same_dtype(false).add_output(out).add_const_input(self).build();
+            run(it, name, {.c = code}, Opts{.out_ct = CT::F32, .in_ct = CT::C64});
+            return out;
+        }
+        bool make_complex(const Tensor &a, const Tensor &b, Tensor &out, const char *name, const char *code)
+        {
+            if (a.scalar_type() != at::kFloat || b.scalar_type() != at::kFloat || out.scalar_type() != at::kComplexFloat)
+                return false;
+            auto it = at::TensorIteratorConfig()
+                          .check_all_same_dtype(false)
+                          .add_output(out)
+                          .add_const_input(a)
+                          .add_const_input(b)
+                          .build();
+            return run(it, name, {code}, Opts{.out_ct = CT::C64, .in_ct = CT::F32});
+        }
+        Tensor &complex_out_fn(const Tensor &real, const Tensor &imag, Tensor &out)
+        {
+            if (!make_complex(real, imag, out, "complex", "vec2<f32>(x0, x1)"))
+                return WEBGPU_FALLBACK(complex, out)(real, imag, out);
+            return out;
+        }
+        Tensor &polar_out_fn(const Tensor &abs, const Tensor &angle, Tensor &out)
+        {
+            if (!make_complex(abs, angle, out, "polar", "c_polar(x0, x1)"))
+                return WEBGPU_FALLBACK(polar, out)(abs, angle, out);
+            return out;
+        }
+        Tensor &conj_physical_out_fn(const Tensor &self, Tensor &out)
+        {
+            auto it = at::TensorIterator::unary_op(out, self);
+            if (!iter_ok(it) || !run(it, "conj_physical", {"x0", "x0", "x0", "x0", "c_conj(x0)"}))
+                return WEBGPU_FALLBACK(conj_physical, out)(self, out);
+            return out;
+        }
+        Tensor &conj_physical_inplace_fn(Tensor &self) { return self.is_complex() ? conj_physical_out_fn(self, self) : self; }
+
         // ----------------------------------------------------------- angle
         // Real inputs: pi for negatives, 0 otherwise, NaN kept; integers
         // promote to the default float dtype.
         Tensor &angle_out_fn(const Tensor &self, Tensor &out)
         {
+            if (self.scalar_type() == at::kComplexFloat && is_webgpu(out) && out.scalar_type() == at::kFloat)
+                return complex_to_real(self, out, "angle", "c_angle(x0)");
             if (self.is_complex() || !gpu_dtypes_ok({self, out}))
                 return WEBGPU_FALLBACK(angle, out)(self, out);
             auto it = at::TensorIterator::unary_float_op(out, self);
@@ -211,6 +253,11 @@ namespace torch_webgpu::ops
         }
         Tensor angle_fn(const Tensor &self)
         {
+            if (self.scalar_type() == at::kComplexFloat)
+            {
+                Tensor r = at::empty(self.sizes(), self.options().dtype(at::kFloat));
+                return complex_to_real(self, r, "angle", "c_angle(x0)");
+            }
             if (self.is_complex() || !gpu_dtypes_ok({self}))
                 return WEBGPU_FALLBACK0(angle)(self);
             Tensor out;
@@ -313,6 +360,10 @@ namespace torch_webgpu::ops
         m.impl("nextafter.out", TORCH_FN(nextafter_out_fn));
         m.impl("nextafter_", TORCH_FN(nextafter_inplace_fn));
         m.impl("frexp.Tensor_out", TORCH_FN(frexp_out_fn));
+        m.impl("complex.out", TORCH_FN(complex_out_fn));
+        m.impl("polar.out", TORCH_FN(polar_out_fn));
+        m.impl("conj_physical.out", TORCH_FN(conj_physical_out_fn));
+        m.impl("conj_physical_", TORCH_FN(conj_physical_inplace_fn));
         m.impl("angle", TORCH_FN(angle_fn));
         m.impl("angle.out", TORCH_FN(angle_out_fn));
         m.impl("rsub.Tensor", TORCH_FN(rsub_fn));

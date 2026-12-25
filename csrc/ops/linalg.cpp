@@ -23,6 +23,11 @@ namespace torch_webgpu::ops
         // others use the CPU fallback.
         bool mm_dtypes_ok(std::initializer_list<std::reference_wrapper<const Tensor>> ts)
         {
+            bool all_complex = true;
+            for (const Tensor &t : ts)
+                all_complex = all_complex && is_webgpu(t) && t.scalar_type() == at::kComplexFloat;
+            if (all_complex)
+                return true;
             for (const Tensor &t : ts)
                 if (is_webgpu(t) && (!wgsl::is_compute_dtype(t.scalar_type()) || t.scalar_type() == at::kLong ||
                                      t.scalar_type() == at::kBool))
@@ -38,11 +43,45 @@ namespace torch_webgpu::ops
             return false;
         }
 
+        // Complex GEMM as one real GEMM over interleaved (re, im) columns:
+        //   [a.re a.im] @ [ w.re  w.im]  = [out.re out.im]
+        //                 [-w.im  w.re]
+        // The dispatcher passes lazy conjugates through for these ops.
+        void complex_gemm(const Tensor &a, const Tensor &w, const Tensor &out, const Tensor &bias, const Scalar &beta,
+                          const Scalar &alpha)
+        {
+            auto plain = [](const Tensor &t)
+            { return t.resolve_conj().resolve_neg().contiguous(); };
+            const int64_t B = out.size(0), M = out.size(1), N = out.size(2), K = a.size(2);
+            Tensor wc = plain(w);
+            Tensor w2 = at::view_as_real(at::stack({wc, wc * Scalar(c10::complex<double>(0, 1))}, 2)).view({B, 2 * K, 2 * N});
+            Tensor a2 = at::view_as_real(plain(a)).view({B, M, 2 * K});
+            const bool simple = !alpha.isComplex() && !beta.isComplex();
+            const bool has_bias = bias.defined() && !beta.equal(0);
+            Tensor res = at::empty({B, M, N}, out.options());
+            Tensor res2 = at::view_as_real(res).view({B, M, 2 * N});
+            Tensor b2 = simple && has_bias ? at::view_as_real(plain(bias)).view({B, M, 2 * N}) : Tensor();
+            kernels::run_matmul(a2, w2, res2, b2, simple ? beta : Scalar(0), simple ? alpha : Scalar(1));
+            if (!simple)
+            {
+                res = res * alpha;
+                if (has_bias)
+                    res = res + bias * beta;
+            }
+            out.copy_(res);
+        }
+
         // Runs out = beta * bias + alpha * a @ w on 3-D views, through a
         // temporary when the output aliases an input.
         void gemm(const Tensor &a, const Tensor &w, const Tensor &out, const Tensor &bias, const Scalar &beta,
                   const Scalar &alpha)
         {
+            if (out.is_complex())
+            {
+                if (out.numel() > 0)
+                    complex_gemm(a, w, out, bias, beta, alpha);
+                return;
+            }
             if (overlaps(out, {a, w, bias}))
             {
                 Tensor tmp = at::empty(out.sizes(), out.options());
@@ -216,6 +255,11 @@ namespace torch_webgpu::ops
             gemm(self.unsqueeze(0).unsqueeze(0), other.unsqueeze(1).unsqueeze(0), out.view({1, 1, 1}), Tensor(), 0, 1);
             return out;
         }
+
+        Tensor vdot_fn(const Tensor &self, const Tensor &other)
+        {
+            return at::dot(self.is_complex() ? self.conj() : self, other);
+        }
     }
 
     TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)
@@ -233,5 +277,6 @@ namespace torch_webgpu::ops
         m.impl("addmv", TORCH_FN(addmv_fn));
         m.impl("addmv.out", TORCH_FN(addmv_out_fn));
         m.impl("dot", TORCH_FN(dot_fn));
+        m.impl("vdot", TORCH_FN(vdot_fn));
     }
 }

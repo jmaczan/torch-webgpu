@@ -28,7 +28,10 @@ namespace torch_webgpu::ops
             const char *i = nullptr;
             const char *b = nullptr;
             const char *l = nullptr; // int64 (emulated i64)
+            const char *c = nullptr; // complex64
         };
+        // Float and complex variants only.
+        inline Expr fc(const char *f, const char *c) { return Expr{f, nullptr, nullptr, nullptr, c}; }
 
         struct Opts
         {
@@ -47,9 +50,15 @@ namespace torch_webgpu::ops
             CT ct = o.in_ct ? *o.in_ct : kernels::common_ct(it);
             const char *code = ct == CT::F32 ? e.f : ct == CT::I32 ? e.i
                                                  : ct == CT::I64   ? e.l
+                                                 : ct == CT::C64   ? e.c
                                                                    : e.b;
             if (code == nullptr)
                 return false;
+            // Kernels computing in a real type would drop imaginary parts.
+            if (ct != CT::C64 && o.input_cts.empty())
+                for (int k = it.noutputs(); k < it.ntensors(); ++k)
+                    if (c10::isComplexType(it.dtype(k)))
+                        return false;
             ElementwiseOp op;
             op.name = name;
             op.code = code;
@@ -73,7 +82,7 @@ namespace torch_webgpu::ops
             {
                 if (k >= it.noutputs() && it.is_cpu_scalar(k))
                     continue;
-                if (!wgsl::is_compute_dtype(it.dtype(k)))
+                if (!wgsl::is_elementwise_dtype(it.dtype(k)))
                     return false;
             }
             return true;
@@ -177,6 +186,7 @@ namespace torch_webgpu::ops
 #define A5(a, b, c, d, e) , a, b, c, d, e
 
     using pw::Expr;
+    using pw::fc;
     using pw::Opts;
     using pw::run;
     using pw::iter_ok;

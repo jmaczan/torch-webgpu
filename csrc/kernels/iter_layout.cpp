@@ -116,12 +116,14 @@ namespace torch_webgpu::kernels
             if (o.cpu_scalar)
             {
                 // CPU 0-dim tensors (e.g. Python numbers) are passed as
-                // uniforms in their own compute type. Double/complex scalars
-                // become f32, matching the f32 compute precision.
+                // uniforms in their own compute type. Double scalars
+                // become f32 (complex128 ones complex64), the compute precision.
                 TORCH_CHECK(wgsl::is_compute_dtype(o.dtype) || o.dtype == c10::kDouble ||
                                 o.dtype == c10::kComplexDouble || o.dtype == c10::kComplexFloat,
                             "torch_webgpu: unsupported scalar dtype ", o.dtype);
-                if (!wgsl::is_compute_dtype(o.dtype))
+                if (o.dtype == c10::kComplexDouble)
+                    o.dtype = c10::kComplexFloat;
+                if (!wgsl::is_elementwise_dtype(o.dtype))
                     o.dtype = c10::kFloat;
                 CT ct = wgsl::compute_type(o.dtype);
                 const size_t j = static_cast<size_t>(k - L.noutputs);
@@ -130,7 +132,7 @@ namespace torch_webgpu::kernels
                     // Encode directly in the requested type; record a dtype
                     // with that compute type so codegen sees no conversion.
                     ct = cpu_scalar_cts[j];
-                    o.dtype = ct == CT::F32 ? c10::kFloat : ct == CT::I32 ? c10::kInt : ct == CT::I64 ? c10::kLong : c10::kBool;
+                    o.dtype = ct == CT::F32 ? c10::kFloat : ct == CT::I32 ? c10::kInt : ct == CT::I64 ? c10::kLong : ct == CT::C64 ? c10::kComplexFloat : c10::kBool;
                 }
                 o.scalar_slot = add_scalar(at::Tensor(iter.tensor_base(k)).item(), ct);
                 continue;
