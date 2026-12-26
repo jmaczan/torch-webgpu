@@ -74,6 +74,12 @@ class TestDevice:
         props = torch.webgpu.get_device_properties()
         assert isinstance(props, dict) and props
         assert isinstance(torch.webgpu.get_device_name(), str)
+        cap = torch.webgpu.get_device_capability()
+        assert cap["shader_f16"] == props["shader_f16"]
+        assert cap["subgroups"] == props["subgroups"]
+        assert torch.float32 in cap["supported_dtypes"]
+        assert torch.complex64 in cap["supported_dtypes"]
+        assert torch.float64 not in cap["supported_dtypes"]
 
 
 # ---------------------------------------------------------------- transfers
