@@ -193,17 +193,53 @@ fn gcd_i(x: i32, y: i32) -> i32 {
     return a;
 }
 
-// Python-style modulo (sign of divisor), as torch.remainder.
-// Exact while |a / b| < 2^23: the rounded quotient can be off by one next to
-// a multiple of b, which the last two steps correct.
+// Exact IEEE-754 fmodf in u32 (immune to GPU fast-math and non-FMA drivers
+// such as Mesa lavapipe / llvmpipe).
 fn fmod_f(a: f32, b: f32) -> f32 {
-    let ab = abs(b);
-    if ((bitcast<u32>(b) & 0x7fffffffu) == 0x7f800000u && abs(a) <= 3.4028234e38) { return a; }
-    let x = abs(a);
-    var m = fma(-trunc(x / ab), ab, x);
-    if (m < 0.0) { m = m + ab; }
-    if (m >= ab) { m = m - ab; }
-    return select(m, -m, a < 0.0);
+    var ux = bitcast<u32>(a);
+    var uy = bitcast<u32>(b);
+    let sx = ux & 0x80000000u;
+    ux = ux & 0x7fffffffu;
+    uy = uy & 0x7fffffffu;
+    if (uy == 0u || ux >= 0x7f800000u || uy > 0x7f800000u) { return nan_f(); }
+    if (ux <= uy) {
+        if (ux == uy) { return bitcast<f32>(sx); }
+        return a;
+    }
+    var ex = i32(ux >> 23u);
+    var ey = i32(uy >> 23u);
+    var mx: u32;
+    var my: u32;
+    if (ex == 0) {
+        let lz = i32(countLeadingZeros(ux)) - 8;
+        mx = ux << u32(lz);
+        ex = 1 - lz;
+    } else {
+        mx = (ux & 0x007fffffu) | 0x00800000u;
+    }
+    if (ey == 0) {
+        let lz = i32(countLeadingZeros(uy)) - 8;
+        my = uy << u32(lz);
+        ey = 1 - lz;
+    } else {
+        my = (uy & 0x007fffffu) | 0x00800000u;
+    }
+    for (var n = ex - ey; n > 0; n = n - 1) {
+        if (mx >= my) { mx = mx - my; }
+        if (mx == 0u) { return bitcast<f32>(sx); }
+        mx = mx << 1u;
+    }
+    if (mx >= my) { mx = mx - my; }
+    if (mx == 0u) { return bitcast<f32>(sx); }
+    let shift = i32(countLeadingZeros(mx)) - 8;
+    mx = mx << u32(shift);
+    ex = ey - shift;
+    if (ex > 0) {
+        return bitcast<f32>(sx | (u32(ex) << 23u) | (mx & 0x007fffffu));
+    }
+    let s = u32(1 - ex);
+    if (s >= 24u) { return bitcast<f32>(sx); }
+    return bitcast<f32>(sx | (mx >> s));
 }
 fn remainder_f(a: f32, b: f32) -> f32 {
     var m = fmod_f(a, b);

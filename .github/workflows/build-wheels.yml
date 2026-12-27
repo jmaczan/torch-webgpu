@@ -3,8 +3,6 @@ name: Build Wheels
 on:
   push:
     branches: [main]
-    tags:
-      - 'v*'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -277,12 +275,8 @@ jobs:
           retention-days: 30
 
   build-wheels-macos:
-    name: Build wheels (macOS, ${{ matrix.python }})
+    name: Build wheels (macOS, 3.11-3.14)
     needs: build-dawn-macos
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.11', '3.12', '3.13', '3.14']
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -293,53 +287,106 @@ jobs:
           name: dawn-macos-arm64
           path: dawn-install
 
-      - name: Set up Python
+      # Build all Python versions on one macOS arm64 runner to avoid hitting
+      # GitHub Actions' macOS hosted runner capacity limits.
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-
-      - name: Install build dependencies
-        shell: bash
-        run: |
-          pip install wheel setuptools numpy "torch==$TORCH_VERSION"
-
-      - name: Build wheel
+          python-version: '3.11'
+      - name: Build and verify wheel (3.11)
         shell: bash
         env:
           DAWN_PREFIX: ${{ github.workspace }}/dawn-install
           DISTUTILS_USE_SDK: "1"
         run: |
           set -o pipefail
-          pip wheel -v . --no-deps --no-build-isolation -w dist/ 2>&1 | tee build.log || {
-            # Annotations are readable without access to the job log.
-            grep -E "error[: ]|fatal" build.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
+          pip install wheel setuptools numpy "torch==$TORCH_VERSION"
+          pip wheel -v . --no-deps --no-build-isolation -w dist-3.11/ 2>&1 | tee build-3.11.log || {
+            grep -E "error[: ]|fatal" build-3.11.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
             exit 1; }
-
-      - name: Verify wheel contents
-        run: |
-          echo "=== Checking wheel contents ==="
-          cd dist
-          python -m zipfile -l *.whl
-          # Verify Dawn library is included
-          if python -m zipfile -l *.whl | grep -q "libwebgpu_dawn"; then
-            echo "Dawn library found in wheel"
-          else
-            echo "ERROR: Dawn library NOT found in wheel!"
-            exit 1
-          fi
-          # Verify the extension module is included
-          if python -m zipfile -l *.whl | grep -q "_C.*\.so"; then
-            echo "Extension module found in wheel"
-          else
-            echo "ERROR: Extension module NOT found in wheel!"
-            exit 1
-          fi
-
-      - name: Upload wheel
+          python -m zipfile -l dist-3.11/*.whl | grep -q "libwebgpu_dawn"
+          python -m zipfile -l dist-3.11/*.whl | grep -q "_C.*\.so"
+          rm -rf build/
+      - name: Upload wheel (3.11)
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-macos-arm64-py${{ matrix.python }}
-          path: dist/*.whl
+          name: wheel-macos-arm64-py3.11
+          path: dist-3.11/*.whl
+          retention-days: 30
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify wheel (3.12)
+        shell: bash
+        env:
+          DAWN_PREFIX: ${{ github.workspace }}/dawn-install
+          DISTUTILS_USE_SDK: "1"
+        run: |
+          set -o pipefail
+          pip install wheel setuptools numpy "torch==$TORCH_VERSION"
+          pip wheel -v . --no-deps --no-build-isolation -w dist-3.12/ 2>&1 | tee build-3.12.log || {
+            grep -E "error[: ]|fatal" build-3.12.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
+            exit 1; }
+          python -m zipfile -l dist-3.12/*.whl | grep -q "libwebgpu_dawn"
+          python -m zipfile -l dist-3.12/*.whl | grep -q "_C.*\.so"
+          rm -rf build/
+      - name: Upload wheel (3.12)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64-py3.12
+          path: dist-3.12/*.whl
+          retention-days: 30
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build and verify wheel (3.13)
+        shell: bash
+        env:
+          DAWN_PREFIX: ${{ github.workspace }}/dawn-install
+          DISTUTILS_USE_SDK: "1"
+        run: |
+          set -o pipefail
+          pip install wheel setuptools numpy "torch==$TORCH_VERSION"
+          pip wheel -v . --no-deps --no-build-isolation -w dist-3.13/ 2>&1 | tee build-3.13.log || {
+            grep -E "error[: ]|fatal" build-3.13.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
+            exit 1; }
+          python -m zipfile -l dist-3.13/*.whl | grep -q "libwebgpu_dawn"
+          python -m zipfile -l dist-3.13/*.whl | grep -q "_C.*\.so"
+          rm -rf build/
+      - name: Upload wheel (3.13)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64-py3.13
+          path: dist-3.13/*.whl
+          retention-days: 30
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Build and verify wheel (3.14)
+        shell: bash
+        env:
+          DAWN_PREFIX: ${{ github.workspace }}/dawn-install
+          DISTUTILS_USE_SDK: "1"
+        run: |
+          set -o pipefail
+          pip install wheel setuptools numpy "torch==$TORCH_VERSION"
+          pip wheel -v . --no-deps --no-build-isolation -w dist-3.14/ 2>&1 | tee build-3.14.log || {
+            grep -E "error[: ]|fatal" build-3.14.log | sort -u | head -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done
+            exit 1; }
+          python -m zipfile -l dist-3.14/*.whl | grep -q "libwebgpu_dawn"
+          python -m zipfile -l dist-3.14/*.whl | grep -q "_C.*\.so"
+          rm -rf build/
+      - name: Upload wheel (3.14)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64-py3.14
+          path: dist-3.14/*.whl
           retention-days: 30
 
   build-wheels-windows:
