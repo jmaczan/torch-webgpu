@@ -2,6 +2,8 @@ cff-version: 1.2.0
 title: "torch-webgpu: A Portable WebGPU Backend and TorchInductor Compiler for PyTorch"
 message: "If you use this software in your research, please cite it using the metadata below."
 type: software
+version: "0.1.0"
+date-released: "2026-12-27"
 authors:
   - family-names: Maczan
     given-names: Jędrzej

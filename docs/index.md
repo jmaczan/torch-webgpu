@@ -68,6 +68,7 @@ If you use this software, please cite it using [CITATION.cff](https://github.com
   author = {Maczan, Jędrzej},
   title = {{torch-webgpu: A Portable WebGPU Backend and TorchInductor Compiler for PyTorch}},
   url = {https://github.com/jmaczan/torch-webgpu},
+  version = {0.1.0},
   year = {2026}
 }
 ```
