@@ -8,7 +8,7 @@
 ![PyPI version](https://img.shields.io/pypi/v/torch-webgpu)
 ![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)
 
-See also the WebGPU benchmark paper: [Characterizing WebGPU Dispatch Overhead for LLM Inference Across Four GPU Vendors, Three Backends, and Three Browsers](https://arxiv.org/abs/2604.02344)
+See also: [Dispatch Overhead, Not Kernel Quality: The Performance Bottleneck in Single-Stream WebGPU LLM Inference](https://arxiv.org/abs/2608.08730) and [Inference Everywhere with torch-webgpu: A Portable, Open-Source PyTorch Backend for Distributing Inference Across Heterogeneous Edge Devices](https://openreview.net/forum?id=mvSb28WSoj)
 
 ## Example: Tensors and models on WebGPU
 
