@@ -78,53 +78,6 @@ jobs:
           path: dawn-install
           retention-days: 7
 
-  build-dawn-macos:
-    name: Build Dawn (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Show environment
-        run: |
-          echo "macOS version:"
-          sw_vers
-          echo "Xcode version:"
-          xcodebuild -version
-          echo "Available disk space:"
-          df -h
-
-      - name: Install dependencies
-        run: |
-          brew install cmake ninja
-
-      - name: Cache Dawn
-        id: cache-dawn
-        uses: actions/cache@v4
-        with:
-          path: dawn-install
-          key: dawn-v5-macos-arm64-${{ hashFiles('scripts/build-dawn.sh') }}
-
-      - name: Build Dawn
-        if: steps.cache-dawn.outputs.cache-hit != 'true'
-        run: |
-          # Pinned revision, as on the other platforms.
-          ./scripts/build-dawn.sh dawn-install
-
-      - name: Verify installation
-        run: |
-          echo "=== dawn-install contents ==="
-          find dawn-install -type f
-          echo "=== Library check ==="
-          ls -la dawn-install/lib/
-          file dawn-install/lib/libwebgpu_dawn.dylib
-
-      - name: Upload Dawn artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dawn-macos-arm64
-          path: dawn-install
-          retention-days: 7
-
   build-dawn-windows:
     name: Build Dawn (Windows)
     runs-on: windows-latest
@@ -275,25 +228,64 @@ jobs:
           retention-days: 30
 
   build-wheels-macos:
-    name: Build wheels (macOS, 3.11-3.14)
-    needs: build-dawn-macos
+    name: Build & test wheels (macOS, 3.11-3.14)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download Dawn
-        uses: actions/download-artifact@v4
+      # Keep Dawn cache restore, all 4 wheel builds, and smoke tests on a
+      # single macos-latest runner so the workflow only ever acquires one
+      # macOS arm64 hosted runner.
+      - name: Cache Dawn
+        id: cache-dawn
+        uses: actions/cache@v4
         with:
-          name: dawn-macos-arm64
           path: dawn-install
+          key: dawn-v5-macos-arm64-${{ hashFiles('scripts/build-dawn.sh') }}
 
-      # Build all Python versions on one macOS arm64 runner to avoid hitting
-      # GitHub Actions' macOS hosted runner capacity limits.
+      - name: Build Dawn
+        if: steps.cache-dawn.outputs.cache-hit != 'true'
+        run: |
+          brew install cmake ninja
+          ./scripts/build-dawn.sh dawn-install
+
+      - name: Verify Dawn
+        run: |
+          ls -la dawn-install/lib/
+          file dawn-install/lib/libwebgpu_dawn.dylib
+
+      - name: Write smoke test
+        shell: bash
+        run: |
+          cat > /tmp/smoke.py <<'EOF'
+          import faulthandler
+          faulthandler.dump_traceback_later(300, exit=True)
+          import torch, torch_webgpu
+          print(torch_webgpu.__version__, torch.__version__)
+          torch.manual_seed(0)
+          x, y = torch.randn(64, 8), torch.randint(0, 3, (64,))
+          net = torch.nn.Sequential(torch.nn.Linear(8, 32), torch.nn.GELU(), torch.nn.LayerNorm(32), torch.nn.Linear(32, 3))
+          ref = net(x).detach()
+          net = net.to("webgpu")
+          x, y = x.to("webgpu"), y.to("webgpu")
+          torch.testing.assert_close(net(x).detach().cpu(), ref, atol=1e-4, rtol=1e-4)
+          opt = torch.optim.AdamW(net.parameters(), lr=1e-2)
+          losses = []
+          for _ in range(50):
+              opt.zero_grad()
+              loss = torch.nn.functional.cross_entropy(net(x), y)
+              loss.backward()
+              opt.step()
+              losses.append(loss.item())
+          print(torch.webgpu.get_device_properties(), losses[0], losses[-1])
+          assert losses[-1] < 0.5 * losses[0]
+          EOF
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Build and verify wheel (3.11)
+      - name: Build, verify, and smoke-test wheel (3.11)
         shell: bash
         env:
           DAWN_PREFIX: ${{ github.workspace }}/dawn-install
@@ -307,6 +299,11 @@ jobs:
           python -m zipfile -l dist-3.11/*.whl | grep -q "libwebgpu_dawn"
           python -m zipfile -l dist-3.11/*.whl | grep -q "_C.*\.so"
           rm -rf build/
+          python -m venv /tmp/smoke-3.11
+          /tmp/smoke-3.11/bin/pip install dist-3.11/*.whl
+          /tmp/smoke-3.11/bin/python /tmp/smoke.py 2>&1 | tee smoke-3.11.log || {
+            tail -16 smoke-3.11.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
+          rm -rf /tmp/smoke-3.11
       - name: Upload wheel (3.11)
         uses: actions/upload-artifact@v4
         with:
@@ -368,7 +365,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Build and verify wheel (3.14)
+      - name: Build, verify, and smoke-test wheel (3.14)
         shell: bash
         env:
           DAWN_PREFIX: ${{ github.workspace }}/dawn-install
@@ -382,6 +379,11 @@ jobs:
           python -m zipfile -l dist-3.14/*.whl | grep -q "libwebgpu_dawn"
           python -m zipfile -l dist-3.14/*.whl | grep -q "_C.*\.so"
           rm -rf build/
+          python -m venv /tmp/smoke-3.14
+          /tmp/smoke-3.14/bin/pip install dist-3.14/*.whl
+          /tmp/smoke-3.14/bin/python /tmp/smoke.py 2>&1 | tee smoke-3.14.log || {
+            tail -16 smoke-3.14.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
+          rm -rf /tmp/smoke-3.14
       - name: Upload wheel (3.14)
         uses: actions/upload-artifact@v4
         with:
@@ -465,8 +467,9 @@ jobs:
 
   test-wheels:
     name: Test wheels (${{ matrix.os }}, 3.11 & 3.14)
-    needs: [build-wheels-linux, build-wheels-macos, build-wheels-windows]
+    needs: [build-wheels-linux, build-wheels-windows]
     # One platform's build failing must not hide the others' results.
+    # (macOS wheels are smoke-tested inside build-wheels-macos.)
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
@@ -474,8 +477,6 @@ jobs:
         include:
           - os: ubuntu-24.04
             artifact: wheel-linux-x86_64
-          - os: macos-latest
-            artifact: wheel-macos-arm64
           - os: windows-latest
             artifact: wheel-windows-x86_64
     runs-on: ${{ matrix.os }}
