@@ -1,40 +1,40 @@
-### Contributor policy
+# Contributing to torch-webgpu
 
-I have a very little time and need to be picky about contributions, so please make sure you contribute code that is:
-- well thought
-- covered with unit tests
-- you understand everything what you wrote
-- as concise as possible - I can't handle too big PRs, sorry!
+Thank you for your interest in contributing to `torch-webgpu`!
 
-Use LLM at your discretion, but provide exhaustive explanation of what you built and why. Write it by yourself to show that you really understand
+## Contributor policy
 
-I can understand if that sounds too picky, but since I build this project after hours, I need to cut any additional noise. Sorry and thanks for understanding!
+Because the maintainer develops this project part-time, please make sure every contribution is:
 
-### Build from source (only for development)
+- well thought out and narrowly scoped
+- covered with differential unit tests against PyTorch CPU
+- thoroughly understood by the contributor (if you use an AI assistant, explain what you built and why in your own words)
+- concise and easy to review
 
-1. Clone this repo
-2. Build Dawn: `./scripts/build-dawn.sh` (or set `DAWN_PREFIX` to your Dawn installation)
-3. Build: `./build.sh`
+## Reporting issues and bugs
 
-### C++ unit tests
+If you encounter a crash, numerical mismatch against CPU, build problem, or missing operator, please [open a GitHub issue](https://github.com/jmaczan/torch-webgpu/issues) and include:
 
-0. Remember to rebuild your code before testing - `./build.sh`
-1. `chmod +x build-ctests.sh run-ctests.sh`
-2. Update `build-ctests.sh` with your paths
-3. `rm -rf build/ctests`
-4. `./build-ctests.sh`
-5. `./run-ctests.sh`
+- your OS, GPU model, Dawn backend (`vulkan`, `metal`, `d3d12`, or `opengles`), Python version, and PyTorch version
+- the output of `python -c "import torch, torch_webgpu; print(torch.webgpu.get_device_properties())"`
+- a minimal reproducible script (and, for runtime errors, output with `TORCH_WEBGPU_DEBUG=1`)
 
-### C++ benchmarks
+## Seeking support
 
-0. Remember to rebuild your code before testing - `./build.sh` and optionally log in to your wandb.ai account
-1. `chmod +x build-benchmark.sh run-benchmark.sh`
-2. Update `build-benchmark.sh` with your paths
-3. `rm -rf build/benchmarks`
-4. `./build-benchmark.sh`
-5. `./run-benchmark.sh`
+For usage questions, library integration help, or design discussions, please open a [GitHub issue](https://github.com/jmaczan/torch-webgpu/issues) or consult the documentation at <https://torch-webgpu.maczan.pl>.
 
-### Python unit tests
+## Development setup
 
-0. Remember to rebuild your code before testing - `./build.sh`
-1. `pytest tests` to run all tests. `pytest tests/ops/test_cos.py` to run a chosen test file, like here we test cosinus
+1. Clone the repository: `git clone https://github.com/jmaczan/torch-webgpu.git`
+2. Build Dawn: `./scripts/build-dawn.sh` (or set `DAWN_PREFIX` to an existing Dawn installation)
+3. Build and install in editable mode: `./build.sh` (`python -m pip install -e . --no-build-isolation`)
+
+## Running tests
+
+- **All suites (Python + C++):** `./test.sh` (`SKIP_CTESTS=1 ./test.sh` for Python only)
+- **Fast Python subset:** `pytest tests -m "not slow"`
+- **Single test file:** `pytest tests/ops/test_cos.py`
+- **C++ unit tests:** `./build-ctests.sh && ./run-ctests.sh`
+- **Benchmarks:** `python benchmarks/suite.py`
+
+See [docs/development/contributing.md](docs/development/contributing.md) and [docs/development/testing.md](docs/development/testing.md) for detailed instructions on adding native kernels, compiler passes, and tests.

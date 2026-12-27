@@ -43,7 +43,7 @@ cd torch-webgpu
 ./scripts/build-dawn.sh
 
 # Install in development mode
-pip install -e .
+pip install -e . --no-build-isolation
 ```
 
 See [Building from Source](../development/building.md) for detailed instructions.

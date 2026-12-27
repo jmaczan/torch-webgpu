@@ -61,15 +61,13 @@ Ready to try it? Head to the [Installation](getting-started/installation.md) gui
 
 ## Cite
 
-If you use this software, please cite it as below.
+If you use this software, please cite it using [CITATION.cff](https://github.com/jmaczan/torch-webgpu/blob/main/CITATION.cff) or the BibTeX entry below:
 
 ```bibtex
-@software{Maczan_torch-webgpu_2025,
-author = {Maczan, Jędrzej Paweł},
-month = oct,
-title = {{torch-webgpu - PyTorch compiler and WebGPU runtime}},
-url = {https://github.com/jmaczan/torch-webgpu},
-version = {1.0.0},
-year = {2025}
+@software{Maczan_torch-webgpu,
+  author = {Maczan, Jędrzej},
+  title = {{torch-webgpu: A Portable WebGPU Backend and TorchInductor Compiler for PyTorch}},
+  url = {https://github.com/jmaczan/torch-webgpu},
+  year = {2026}
 }
 ```

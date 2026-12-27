@@ -5,34 +5,260 @@ Outputs:
   paper/fig_architecture.pdf  -- System architecture and compilation/execution paths
   paper/fig_evaluation.pdf    -- Native ATen op coverage & torch.compile dispatch reduction
 
-Run with:
+Usage:
+  # Regenerate PDFs from recorded deterministic measurements (no GPU/HF models needed):
   uv run --no-project --with matplotlib --with numpy python paper/generate_figures.py
+
+  # Re-measure ATen op coverage live from the installed torch_webgpu (and save JSON):
+  python paper/generate_figures.py --measure-ops --save-metrics paper/metrics.json
+
+  # Re-measure both ATen coverage and decode dispatches across the five HF models:
+  HF_HUB_OFFLINE=1 python paper/generate_figures.py --measure-all --save-metrics paper/metrics.json
 """
 
 from __future__ import annotations
 
+import argparse
+import gc
+import json
+import os
+import warnings
+from collections import defaultdict
 from pathlib import Path
-
-import matplotlib.pyplot as plt
-import numpy as np
-from matplotlib.lines import Line2D
-from matplotlib.patches import FancyArrowPatch
-
-from style import (
-    PALETTE,
-    add_rounded_cards,
-    apply_google_paper_style,
-    draw_pill_bar,
-    draw_rounded_box_in,
-)
 
 OUT_DIR = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------------------
+# Deterministic measurement helpers (reproducible on any installed torch_webgpu)
+# ---------------------------------------------------------------------------
+def categorize_aten_op(name: str) -> str:
+    """Assign each CPU-dispatched ATen op in native_functions.yaml to one category."""
+    base = name.split(".")[0]
+    if "fake_quantize" in base:
+        return "Neural net & QAT"
+    if any(
+        k in base
+        for k in (
+            "mkldnn", "quantize", "dequantize", "_quant", "int4pack", "int8pack",
+            "_nested", "jagged", "_test_", "_foobar", "assert_async", "dep_token",
+            "from_file", "for_cpu",
+        )
+    ):
+        return "CPU-only / quant / nested"
+    if any(
+        k in base
+        for k in (
+            "sparse", "sspaddmm", "spdiags", "_coalesce", "crow_indices",
+            "col_indices", "ccol_indices", "row_indices", "to_sparse",
+        )
+    ):
+        return "Sparse tensors"
+    if any(
+        k in base
+        for k in (
+            "linalg", "cholesky", "lu_", "_lu_", "geqrf", "ormqr", "triangular",
+            "svd", "eigh", "eig", "mm", "bmm", "addmm", "addmv", "addr", "dot",
+            "vdot", "mv", "matmul", "baddbmm", "ger", "orgqr", "inverse", "solve",
+            "det", "slogdet", "qr", "pinv", "lstsq",
+        )
+    ):
+        return "GEMM & linalg"
+    if any(
+        k in base
+        for k in (
+            "conv", "pool", "batch_norm", "layer_norm", "group_norm", "instance_norm",
+            "rms_norm", "softmax", "log_softmax", "nll_loss", "cross_entropy",
+            "binary_cross_entropy", "mse_loss", "l1_loss", "smooth_l1", "huber",
+            "kl_div", "ctc", "margin_loss", "upsample", "grid_sampler", "col2im",
+            "im2col", "embedding", "pad", "scaled_dot_product", "rnn", "lstm",
+            "gru", "dropout", "pixel_", "channel_shuffle", "elu", "gelu", "silu",
+            "relu", "glu", "mish", "hardshrink", "softshrink", "hardswish",
+            "hardsigmoid", "hardtanh", "leaky_relu", "prelu", "rrelu", "selu",
+            "celu", "softplus", "threshold", "log_sigmoid", "pdist", "cdist",
+            "cosine", "triplet", "adaptive_", "fractional_", "max_unpool",
+            "reflection_pad", "replication_pad", "bilinear", "slow_conv", "cudnn",
+            "miopen", "fused_sdp", "transform_bias_rescale",
+        )
+    ):
+        return "Neural net & QAT"
+    if any(k in base for k in ("fft", "ifft", "rfft", "irfft", "hfft", "ihfft", "stft")):
+        return "FFT & spectral"
+    if any(
+        k in base
+        for k in (
+            "sort", "topk", "kthvalue", "median", "nanmedian", "mode", "unique",
+            "searchsorted", "isin", "histc", "histogram", "bincount", "bucketize",
+            "index", "gather", "scatter", "take", "put", "nonzero", "masked_",
+            "select", "slice", "cat", "stack", "split", "chunk", "flip", "roll",
+            "rot90", "narrow", "repeat", "tile", "tril", "triu", "diag", "trace",
+            "renorm", "argwhere",
+        )
+    ):
+        return "Indexing & sorting"
+    if any(
+        k in base
+        for k in (
+            "sum", "mean", "prod", "var", "std", "norm", "amax", "amin", "max",
+            "min", "argmax", "argmin", "all", "any", "cumsum", "cumprod", "cummax",
+            "cummin", "logcumsumexp", "logsumexp", "nansum", "nanmean", "quantile",
+            "aminmax", "count_nonzero", "dist",
+        )
+    ):
+        return "Reductions & scans"
+    if any(
+        k in base
+        for k in (
+            "rand", "normal", "uniform", "bernoulli", "exponential", "geometric",
+            "cauchy", "log_normal", "poisson", "gamma", "dirichlet", "multinomial",
+            "philox", "binomial",
+        )
+    ):
+        return "Random sampling"
+    return "Elementwise & math"
+
+
+def measure_op_coverage() -> list[tuple[str, int, int]]:
+    import torch
+    import torchgen
+    import yaml
+    import torch_webgpu  # noqa: F401 - registers PrivateUse1 kernels
+
+    path = os.path.join(
+        os.path.dirname(torchgen.__file__), "packaged/ATen/native/native_functions.yaml"
+    )
+    with open(path) as f:
+        entries = yaml.load(f, Loader=yaml.CSafeLoader)
+
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for e in entries:
+        name = e["func"].split("(")[0]
+        dispatch = e.get("dispatch") or {}
+        keys = set()
+        for k in dispatch:
+            keys.update(x.strip() for x in k.split(","))
+        if "CPU" not in keys:
+            continue
+        qual = "aten::" + name.split(".")[0]
+        overload = name.split(".")[1] if "." in name else ""
+        try:
+            has = torch._C._dispatch_has_kernel_for_dispatch_key(
+                qual + ("." + overload if overload else ""), "PrivateUse1"
+            )
+        except RuntimeError:
+            has = False
+        cat = categorize_aten_op(name)
+        counts[cat][0] += int(has)
+        counts[cat][1] += 1
+
+    rows = [(k, v[0], v[1]) for k, v in counts.items()]
+    rows.sort(key=lambda r: -(r[1] / r[2]))
+    return rows
+
+
+DECODE_MODELS = [
+    ("SmolLM2-135M\n(Llama, 30L)", "HuggingFaceTB/SmolLM2-135M", "sdpa"),
+    ("Pythia-160M\n(GPT-NeoX, 12L)", "EleutherAI/pythia-160m-deduped", "sdpa"),
+    ("GPT-2\n(124M, 12L)", "openai-community/gpt2", "sdpa"),
+    ("GPT-Neo-125M\n(12L)", "EleutherAI/gpt-neo-125m", "eager"),
+    ("OPT-125M\n(12L)", "facebook/opt-125m", "sdpa"),
+]
+
+
+def measure_decode_dispatches() -> list[tuple[str, int, int, int, int]]:
+    import torch
+    import torch_webgpu
+    from transformers import AutoModelForCausalLM, StaticCache
+
+    warnings.filterwarnings("ignore")
+    rows: list[tuple[str, int, int, int, int]] = []
+    for label, model_id, attn_impl in DECODE_MODELS:
+        gc.collect()
+        torch.webgpu.empty_cache()
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=torch.bfloat16, attn_implementation=attn_impl
+        ).eval().to("webgpu")
+        layers = getattr(
+            model.config,
+            "num_hidden_layers",
+            getattr(model.config, "n_layer", getattr(model.config, "num_layers", 0)),
+        )
+
+        def run_mode(compile_it: bool, no_linear: str) -> int:
+            torch._dynamo.reset()
+            os.environ["TORCH_WEBGPU_NO_LINEAR_FUSION"] = no_linear
+            cache = StaticCache(config=model.config, max_cache_len=64)
+            prompt = torch.randint(0, 1000, (1, 16), device="webgpu")
+            with torch.no_grad():
+                model(prompt, past_key_values=cache, cache_position=torch.arange(16, device="webgpu"))
+            torch.webgpu.synchronize()
+
+            fn = torch.compile(model.forward) if compile_it else model.forward
+            tok = torch.randint(0, 1000, (1, 1), device="webgpu")
+            with torch.no_grad():
+                for pos in (16, 17):
+                    fn(tok, past_key_values=cache, cache_position=torch.tensor([pos], device="webgpu"))
+            torch.webgpu.synchronize()
+
+            fb0 = set(torch_webgpu._C._fallback_ops())
+            d0 = torch_webgpu._C._runtime_stats()["dispatches"]
+            with torch.no_grad():
+                for pos in range(18, 26):
+                    fn(tok, past_key_values=cache, cache_position=torch.tensor([pos], device="webgpu"))
+            torch.webgpu.synchronize()
+            d1 = torch_webgpu._C._runtime_stats()["dispatches"]
+            fallbacks = sorted(set(torch_webgpu._C._fallback_ops()) - fb0)
+            assert not fallbacks, f"Unexpected CPU fallbacks for {model_id}: {fallbacks}"
+            del cache
+            torch._dynamo.reset()
+            gc.collect()
+            torch.webgpu.empty_cache()
+            return int(round((d1 - d0) / 8))
+
+        eager = run_mode(False, "0")
+        no_gemv_fx = run_mode(True, "1")
+        full = run_mode(True, "0")
+        rows.append((label, layers, eager, no_gemv_fx, full))
+        del model
+        gc.collect()
+        torch.webgpu.empty_cache()
+
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Recorded deterministic snapshot (PyTorch 2.15, verified with --measure-all)
+# ---------------------------------------------------------------------------
+OP_COVERAGE_ROWS = [
+    ("FFT & spectral", 6, 6),
+    ("Elementwise & math", 186, 191),
+    ("Reductions & scans", 49, 54),
+    ("Indexing & sorting", 69, 79),
+    ("Neural net & QAT", 156, 203),
+    ("GEMM & linalg", 63, 86),
+    ("Random sampling", 15, 21),
+    ("Sparse tensors", 6, 9),
+    ("CPU-only / quant / nested", 0, 37),
+]
+
+DECODE_DISPATCH_ROWS = [
+    # (label, layers, eager_total, no_gemv_fx_total, full_total)
+    ("SmolLM2-135M\n(Llama, 30L)", 30, 1468, 426, 246),
+    ("Pythia-160M\n(GPT-NeoX, 12L)", 12, 381, 117, 117),
+    ("GPT-2\n(124M, 12L)", 12, 314, 124, 124),
+    ("GPT-Neo-125M\n(12L)", 12, 389, 207, 171),
+    ("OPT-125M\n(12L)", 12, 271, 222, 198),
+]
+
+
+# ---------------------------------------------------------------------------
 # Figure 1: Architecture diagram (pure inch-space rounded Material cards)
 # ---------------------------------------------------------------------------
-def build_architecture_figure(out_path: Path) -> None:
+def build_architecture_figure(out_path: Path, op_have: int, op_total: int) -> None:
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyArrowPatch
+    from style import PALETTE, apply_google_paper_style, draw_rounded_box_in
+
     apply_google_paper_style()
     W, H = 6.30, 4.18
     fig = plt.figure(figsize=(W, H), dpi=300)
@@ -99,7 +325,6 @@ def build_architecture_figure(out_path: Path) -> None:
     x_left = pad_x
     x_right = pad_x + col_w + gutter
 
-    # Left card: Eager Path (C++ PrivateUse1)
     draw_rounded_box_in(fig, x_left, y_mid, col_w, h_mid, facecolor=PALETTE["card"], radius_pt=7.0, zorder=0)
     draw_rounded_box_in(fig, x_left + 0.08, y_mid + h_mid - 0.29, col_w - 0.16, 0.21,
                         facecolor=PALETTE["orange"], alpha=0.22, radius_pt=5.5, zorder=2)
@@ -108,7 +333,7 @@ def build_architecture_figure(out_path: Path) -> None:
 
     pill_chip(
         x_left + 0.08, y_mid + 0.62, col_w - 0.16, 0.51,
-        "Native ATen Kernels (550 / 686 ops)",
+        f"Native ATen Kernels ({op_have} / {op_total} ops)",
         "GEMM/GEMV · Flash & decode SDPA · conv\nRNN · FFT · linalg · sparse · QAT",
         PALETTE["white"], alpha=1.0, edge=PALETTE["border"], edge_lw=0.6,
     )
@@ -119,7 +344,6 @@ def build_architecture_figure(out_path: Path) -> None:
         PALETTE["sand_fill"], alpha=0.45, edge=PALETTE["sand_edge"], edge_lw=0.7,
     )
 
-    # Right card: Compiled Path (TorchInductor WGSL)
     draw_rounded_box_in(fig, x_right, y_mid, col_w, h_mid, facecolor=PALETTE["card"], radius_pt=7.0, zorder=0)
     draw_rounded_box_in(fig, x_right + 0.08, y_mid + h_mid - 0.29, col_w - 0.16, 0.21,
                         facecolor=PALETTE["orange"], alpha=0.22, radius_pt=5.5, zorder=2)
@@ -197,10 +421,8 @@ def build_architecture_figure(out_path: Path) -> None:
     ftext(x_right + col_w / 2 + 0.08, (y_top + y_mid + h_mid) / 2, "FX / Inductor", size=6.5,
           color=PALETTE["axis"], ha="left")
 
-    # Compiled path calls native GEMM / SDPA / multi_linear ops
     farrow(x_right, y_mid + 0.88, x_left + col_w, y_mid + 0.88, color=PALETTE["orange"], lw=1.2)
 
-    # Eager & Compiled -> Shared Runtime Core
     farrow(x_left + col_w / 2, y_mid, x_left + col_w / 2, y_core + h_core + 0.015, color=PALETTE["orange"])
     farrow(x_right + col_w / 2, y_mid, x_right + col_w / 2, y_core + h_core + 0.015, color=PALETTE["orange"])
     ftext(x_left + col_w / 2 - 0.08, (y_mid + y_core + h_core) / 2, "WGSL launch", size=6.4,
@@ -208,7 +430,6 @@ def build_architecture_figure(out_path: Path) -> None:
     ftext(x_right + col_w / 2 + 0.08, (y_mid + y_core + h_core) / 2, "_wgsl_run", size=6.4,
           family="monospace", color=PALETTE["axis"], ha="left")
 
-    # Shared Runtime Core -> Dawn
     farrow(W / 2, y_core, W / 2, y_bot + h_bot + 0.015, color=PALETTE["charcoal"])
     ftext(W / 2 + 0.10, (y_core + y_bot + h_bot) / 2, "WebGPU C++ API (Tint: SPIR-V / MSL / DXIL)",
           size=6.4, color=PALETTE["axis"], ha="left")
@@ -220,36 +441,16 @@ def build_architecture_figure(out_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Figure 2: Two-panel quantitative evaluation (Op coverage + Decode dispatches)
 # ---------------------------------------------------------------------------
-# Exact deterministic counts measured against PyTorch 2.15 (scripts/op_coverage.py):
-# Total CPU-dispatched ATen entries: 686; native PrivateUse1 kernels: 550 (80.2%).
-# The 7 QAT fake_quantize ops are counted in Neural net & QAT; the remaining
-# 37 CPU-only / int-quantized / nested entries intentionally run on CPU.
-OP_COVERAGE_ROWS = [
-    ("FFT & spectral", 6, 6),
-    ("Elementwise & math", 186, 191),
-    ("Reductions & scans", 49, 54),
-    ("Indexing & sorting", 69, 79),
-    ("Neural net & QAT", 156, 203),
-    ("GEMM & linalg", 63, 86),
-    ("Random sampling", 15, 21),
-    ("Sparse tensors", 6, 9),
-    ("CPU-only / quant / nested", 0, 37),
-]
+def build_evaluation_figure(
+    out_path: Path,
+    op_rows: list[tuple[str, int, int]],
+    decode_rows: list[tuple[str, int, int, int, int]],
+) -> None:
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.lines import Line2D
+    from style import PALETTE, add_rounded_cards, apply_google_paper_style, draw_pill_bar
 
-# Exact deterministic GPU dispatches per decode step divided by num_hidden_layers
-# (static KV cache, bfloat16, 0 CPU fallbacks across all 5 architectures).
-# Measured via torch_webgpu._C._runtime_stats()["dispatches"].
-DECODE_DISPATCH_ROWS = [
-    # (label, layers, eager_total, inductor_only_total, full_total)
-    ("SmolLM2-135M\n(Llama, 30L)", 30, 1468, 426, 246),
-    ("Pythia-160M\n(GPT-NeoX, 12L)", 12, 381, 117, 117),
-    ("GPT-2\n(124M, 12L)", 12, 314, 124, 124),
-    ("GPT-Neo-125M\n(12L)", 12, 389, 207, 171),
-    ("OPT-125M\n(12L)", 12, 271, 222, 198),
-]
-
-
-def build_evaluation_figure(out_path: Path) -> None:
     apply_google_paper_style()
     fig, (ax1, ax2) = plt.subplots(
         1, 2,
@@ -260,10 +461,13 @@ def build_evaluation_figure(out_path: Path) -> None:
     fig.subplots_adjust(left=0.22, right=0.97, top=0.81, bottom=0.17)
 
     # ---------------- Panel (a): ATen operator coverage ----------------
-    labels_a = [r[0] for r in OP_COVERAGE_ROWS][::-1]
-    have_a = [r[1] for r in OP_COVERAGE_ROWS][::-1]
-    tot_a = [r[2] for r in OP_COVERAGE_ROWS][::-1]
+    labels_a = [r[0] for r in op_rows][::-1]
+    have_a = [r[1] for r in op_rows][::-1]
+    tot_a = [r[2] for r in op_rows][::-1]
     pct_a = [100.0 * h / t for h, t in zip(have_a, tot_a)]
+    overall_have = sum(have_a)
+    overall_tot = sum(tot_a)
+    overall_pct = 100.0 * overall_have / overall_tot
     y_a = np.arange(len(labels_a))
 
     ax1.set_xlim(0, 136)
@@ -275,16 +479,17 @@ def build_evaluation_figure(out_path: Path) -> None:
     ax1.xaxis.grid(True, color=PALETTE["white"], lw=0.9, zorder=0)
     ax1.yaxis.grid(False)
     ax1.set_xlabel("Native WebGPU kernels (%)", fontsize=8.2, labelpad=5)
-    ax1.set_title("(a) ATen op coverage (550 / 686 = 80.2%)", fontsize=7.9,
-                  fontweight="medium", loc="left", pad=9)
-
-    ax1.axvline(80.2, color=PALETTE["ref"], ls="--", lw=0.75, zorder=1)
+    ax1.set_title(
+        f"(a) ATen op coverage ({overall_have} / {overall_tot} = {overall_pct:.1f}%)",
+        fontsize=7.9, fontweight="medium", loc="left", pad=9,
+    )
+    ax1.axvline(overall_pct, color=PALETTE["ref"], ls="--", lw=0.75, zorder=1)
 
     # ---------------- Panel (b): Decode dispatches per layer ----------------
-    labels_b = [r[0] for r in DECODE_DISPATCH_ROWS][::-1]
-    eager_pl = [r[2] / r[1] for r in DECODE_DISPATCH_ROWS][::-1]
-    ind_pl = [r[3] / r[1] for r in DECODE_DISPATCH_ROWS][::-1]
-    full_pl = [r[4] / r[1] for r in DECODE_DISPATCH_ROWS][::-1]
+    labels_b = [r[0] for r in decode_rows][::-1]
+    eager_pl = [r[2] / r[1] for r in decode_rows][::-1]
+    no_gemv_pl = [r[3] / r[1] for r in decode_rows][::-1]
+    full_pl = [r[4] / r[1] for r in decode_rows][::-1]
     y_b = np.arange(len(labels_b))
 
     ax2.set_xlim(0, 62)
@@ -307,24 +512,16 @@ def build_evaluation_figure(out_path: Path) -> None:
                       edgecolor=PALETTE["border"], lw=0.5, zorder=2)
         if p > 0:
             draw_pill_bar(ax1, 0, p, yi, height_pt=7.0, facecolor=PALETTE["orange"], zorder=3)
-        ax1.text(
-            103.5,
-            yi,
-            f"{h}/{t}",
-            va="center",
-            ha="left",
-            fontsize=7.0,
-            color=PALETTE["ink"],
-            zorder=5,
-        )
+        ax1.text(103.5, yi, f"{h}/{t}", va="center", ha="left",
+                 fontsize=7.0, color=PALETTE["ink"], zorder=5)
 
-    ax1.text(76.5, 0.0, "overall 80.2%", fontsize=6.4, color=PALETTE["axis"],
-             ha="right", va="center", zorder=4)
+    ax1.text(overall_pct - 3.7, 0.0, f"overall {overall_pct:.1f}%", fontsize=6.4,
+             color=PALETTE["axis"], ha="right", va="center", zorder=4)
 
     # Panel (b) grouped horizontal stadium pill bars
     bar_h = 5.4
     dy = 0.22
-    for yi, e_val, i_val, f_val in zip(y_b, eager_pl, ind_pl, full_pl):
+    for yi, e_val, i_val, f_val in zip(y_b, eager_pl, no_gemv_pl, full_pl):
         draw_pill_bar(ax2, 0, e_val, yi + dy, height_pt=bar_h, facecolor=PALETTE["blue"], zorder=3)
         draw_pill_bar(ax2, 0, i_val, yi, height_pt=bar_h, facecolor=PALETTE["coral"], zorder=3)
         draw_pill_bar(ax2, 0, f_val, yi - dy, height_pt=bar_h, facecolor=PALETTE["orange"], zorder=3)
@@ -337,7 +534,7 @@ def build_evaluation_figure(out_path: Path) -> None:
 
     legend_handles = [
         Line2D([0], [0], color=PALETTE["blue"], lw=5.0, solid_capstyle="round", label="Eager WebGPU (b)"),
-        Line2D([0], [0], color=PALETTE["coral"], lw=5.0, solid_capstyle="round", label="Inductor WGSL only (b)"),
+        Line2D([0], [0], color=PALETTE["coral"], lw=5.0, solid_capstyle="round", label="Inductor WGSL, no GEMV FX (b)"),
         Line2D([0], [0], color=PALETTE["orange"], lw=5.0, solid_capstyle="round", label="Native WebGPU (a) / Full torch.compile (b)"),
     ]
     fig.legend(
@@ -346,9 +543,9 @@ def build_evaluation_figure(out_path: Path) -> None:
         bbox_to_anchor=(0.54, 0.995),
         ncol=3,
         frameon=False,
-        fontsize=7.2,
-        handlelength=1.4,
-        columnspacing=1.1,
+        fontsize=7.0,
+        handlelength=1.35,
+        columnspacing=0.95,
     )
 
     fig.savefig(out_path, bbox_inches="tight", pad_inches=0.04, facecolor=PALETTE["white"])
@@ -356,9 +553,43 @@ def build_evaluation_figure(out_path: Path) -> None:
 
 
 def main() -> None:
-    build_architecture_figure(OUT_DIR / "fig_architecture.pdf")
-    build_evaluation_figure(OUT_DIR / "fig_evaluation.pdf")
-    print("Generated:", OUT_DIR / "fig_architecture.pdf", OUT_DIR / "fig_evaluation.pdf")
+    ap = argparse.ArgumentParser(description="Generate JOSS paper figures for torch-webgpu.")
+    ap.add_argument("--measure-ops", action="store_true",
+                    help="Re-measure ATen op coverage from the installed torch_webgpu.")
+    ap.add_argument("--measure-all", action="store_true",
+                    help="Re-measure both ATen op coverage and HF decode dispatches live.")
+    ap.add_argument("--from-metrics", type=Path, default=None,
+                    help="Load previously saved metrics JSON instead of built-in snapshot.")
+    ap.add_argument("--save-metrics", type=Path, default=None,
+                    help="Save measured metrics to JSON.")
+    ap.add_argument("--no-plot", action="store_true",
+                    help="Only collect/save metrics without invoking Matplotlib.")
+    args = ap.parse_args()
+
+    op_rows = OP_COVERAGE_ROWS
+    decode_rows = DECODE_DISPATCH_ROWS
+
+    if args.from_metrics:
+        data = json.loads(args.from_metrics.read_text())
+        op_rows = [tuple(r) for r in data["op_coverage"]]
+        decode_rows = [tuple(r) for r in data["decode_dispatches"]]
+    if args.measure_ops or args.measure_all:
+        op_rows = measure_op_coverage()
+    if args.measure_all:
+        decode_rows = measure_decode_dispatches()
+
+    if args.save_metrics:
+        args.save_metrics.write_text(
+            json.dumps({"op_coverage": op_rows, "decode_dispatches": decode_rows}, indent=2) + "\n"
+        )
+        print("Saved metrics:", args.save_metrics)
+
+    if not args.no_plot:
+        op_have = sum(r[1] for r in op_rows)
+        op_total = sum(r[2] for r in op_rows)
+        build_architecture_figure(OUT_DIR / "fig_architecture.pdf", op_have, op_total)
+        build_evaluation_figure(OUT_DIR / "fig_evaluation.pdf", op_rows, decode_rows)
+        print("Generated:", OUT_DIR / "fig_architecture.pdf", OUT_DIR / "fig_evaluation.pdf")
 
 
 if __name__ == "__main__":

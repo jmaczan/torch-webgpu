@@ -188,11 +188,13 @@ That's ok. The main goal here is to build a bridge (for community) and learn ML 
 
 You can fund the project to give me more spare time to work on it. My email: `github@maczan.pl`
 
-### Did AI built it?
+### Did AI build it?
 
 The project started 26 Oct 2025. I have been coding it by hand and learning a lot about PyTorch internals and ML compilation in general. Once I made the project to the point where you could compile and run MLP on WebGPU, on 10 Jan 2026 I started to generate many missing ops using AI agents. In just 2 days, AI boosted the project from compiling and running MLPs to compiling and running LLMs ❤️
 
-### Open a GitHub issue if you have more questions. Thanks and let's build this bridge!
+### Contributing, bug reports, and support
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on contributing, reporting bugs, and seeking support, or open a [GitHub issue](https://github.com/jmaczan/torch-webgpu/issues).
 
 ## Resources
 

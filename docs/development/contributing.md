@@ -1,19 +1,22 @@
 # Contributing
 
-Thank you for your interest in contributing to torch-webgpu!
+Thank you for your interest in contributing to `torch-webgpu`!
 
 ## Before You Start
 
 Please read the contributor policy:
 
 - Contributions should be **well thought out**
-- Code must be **covered with unit tests**
-- You should **understand everything you wrote**
-- Keep PRs **as concise as possible**
+- Code must be **covered with differential unit tests against PyTorch CPU**
+- You should **understand everything you wrote** (explain your implementation choices in your own words)
+- Keep pull requests **as concise as possible**
 
-The maintainer builds this project after hours and needs to minimize review overhead.
+## Reporting Issues and Seeking Support
 
-## Setting Up Development Environment
+- **Bug reports & feature requests:** [Open a GitHub issue](https://github.com/jmaczan/torch-webgpu/issues) with your OS, GPU/backend (`torch.webgpu.get_device_properties()`), Python and PyTorch versions, and a minimal reproducer. For asynchronous GPU errors, include a run with `TORCH_WEBGPU_DEBUG=1`.
+- **Support & questions:** Use [GitHub Issues](https://github.com/jmaczan/torch-webgpu/issues) for usage questions, model compatibility reports, or architectural discussion.
+
+## Setting Up the Development Environment
 
 ```bash
 # Clone the repo
@@ -23,110 +26,50 @@ cd torch-webgpu
 # Build Dawn
 ./scripts/build-dawn.sh
 
-# Install in development mode
-pip install -e .
+# Build and install in editable mode
+./build.sh   # runs: python -m pip install -e . --no-build-isolation
 
-# Run tests to verify setup
-pytest tests/
+# Run the fast test subset to verify setup
+pytest tests -m "not slow"
 ```
 
 ## Making Changes
 
-### 1. Create a Branch
+1. Create a branch: `git checkout -b feature/my-feature`.
+2. Make your changes following existing style (`ruff` for Python; existing conventions in `csrc/` for C++).
+3. Add or extend unit tests.
+4. Run the test suite:
 
 ```bash
-git checkout -b feature/my-feature
+# Python tests (fast subset)
+pytest tests -m "not slow"
+
+# Full suite (Python + C++ gtests)
+./test.sh
 ```
 
-### 2. Make Your Changes
+5. Open a pull request describing what you changed, why, and how it was tested.
 
-- Follow existing code style
-- Add tests for new functionality
-- Update documentation if needed
+## Adding a Native Operator
 
-### 3. Run Tests
+To check which ATen operators currently fall back to the CPU:
 
 ```bash
-# Python tests
-pytest tests/
-
-# C++ tests (if you modified C++ code)
-./build-ctests.sh
-./run-ctests.sh
+python scripts/op_coverage.py --missing
 ```
 
-### 4. Submit PR
+To add a native WebGPU kernel:
 
-- Write a clear description of what you changed and why
-- Link any related issues
-- Be prepared to explain your implementation choices
+1. **Implement the C++ kernel** in the matching module under `csrc/ops/` (reusing helpers in `csrc/kernels/wgsl.h`, `csrc/kernels/elementwise.h`, and `csrc/core/binding_set.h`).
+2. **Register it under `PrivateUse1`** using `TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)`.
+3. **Rebuild the extension:** `./build.sh`.
+4. **Verify differentially against CPU:**
+   - Run the PyTorch OpInfo runner (eager, gradients, and `torch.compile`):
+     ```bash
+     python tests/opinfo/opinfo_runner.py --filter '^my_op$'
+     python tests/opinfo/opinfo_runner.py --filter '^my_op$' --grad
+     python tests/opinfo/opinfo_runner.py --filter '^my_op$' --compiled
+     ```
+   - Add targeted edge-case tests (NaN/Inf semantics, empty tensors, non-contiguous strides, buffer aliasing) in `tests/ops/`.
 
-## Adding a New Op
-
-To add support for a new PyTorch operation:
-
-### 1. Add to High IR
-
-In `python/torch_webgpu/compiler/high_ir.py`:
-
-```python
-class HighIROp(StrEnum):
-    # ... existing ops ...
-    MY_NEW_OP = auto()
-```
-
-Add the node class and mapping.
-
-### 2. Add to Low IR
-
-In `python/torch_webgpu/compiler/low_ir.py`:
-
-```python
-high_ir_op_to_low_ir_op = {
-    # ... existing mappings ...
-    HighIROp.MY_NEW_OP: [LowIROp.RUN_SHADER],
-}
-```
-
-### 3. Add to Lowering
-
-In `python/torch_webgpu/compiler/lowering.py`:
-
-```python
-SHADER_TO_FUNC = {
-    # ... existing mappings ...
-    "my_new_op": torch.my_new_op,
-}
-```
-
-### 4. Add Tests
-
-Create `tests/ops/test_my_new_op.py`:
-
-```python
-import torch
-import torch_webgpu
-
-def test_my_new_op():
-    x = torch.randn(3, 4)
-    expected = torch.my_new_op(x)
-
-    # Test via compile
-    @torch.compile(backend=webgpu_backend)
-    def fn(x):
-        return torch.my_new_op(x)
-
-    result = fn(x)
-    torch.testing.assert_close(result, expected)
-```
-
-## Code Style
-
-- Python: Follow PEP 8
-- C++: Follow existing style in `csrc/`
-- Use meaningful variable names
-- Add comments for non-obvious logic
-
-## Questions?
-
-Open an issue on GitHub if you have questions about contributing.
+For `torch.compile` lowering or post-grad FX passes, see `python/torch_webgpu/_inductor/` (`wgsl.py`, `fx_passes.py`, `runtime.py`) and `tests/compile/test_inductor.py`.

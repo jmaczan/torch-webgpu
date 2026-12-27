@@ -78,7 +78,7 @@ Once Dawn is built:
 export DAWN_PREFIX=/path/to/dawn-install
 
 # Build and install
-pip install -e .
+pip install -e . --no-build-isolation
 ```
 
 Or use the build script:
@@ -112,14 +112,14 @@ extra_compile_args = ["-g", "-O0"]  # Instead of "-O2"
 
 ```bash
 export DAWN_PREFIX=/custom/path/to/dawn
-pip install -e .
+pip install -e . --no-build-isolation
 ```
 
 ## Troubleshooting
 
 ### CMake not found
 
-Install CMake 3.16 or higher.
+Install CMake 3.29 or higher.
 
 ### Dawn build fails
 
