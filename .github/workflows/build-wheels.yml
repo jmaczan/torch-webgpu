@@ -464,15 +464,13 @@ jobs:
           retention-days: 30
 
   test-wheels:
-    name: Test wheels (${{ matrix.os }}, ${{ matrix.python }})
+    name: Test wheels (${{ matrix.os }}, 3.11 & 3.14)
     needs: [build-wheels-linux, build-wheels-macos, build-wheels-windows]
     # One platform's build failing must not hide the others' results.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
-        python: ['3.11', '3.14']
         include:
           - os: ubuntu-24.04
             artifact: wheel-linux-x86_64
@@ -482,46 +480,32 @@ jobs:
             artifact: wheel-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-
-      - name: Download wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}-py${{ matrix.python }}
-          path: dist/
-
       - name: Install a software Vulkan driver
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1
 
-      - name: Install wheel
-        shell: bash
-        # The wheel itself must pull in the right PyTorch.
-        run: |
-          pip install dist/*.whl
+      - name: Download wheel (3.11)
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-py3.11
+          path: dist-3.11/
 
-      - name: Test import
-        shell: bash
-        run: |
-          python -c "import torch_webgpu, torch; print(torch_webgpu.__version__, torch.__version__)"
+      - name: Download wheel (3.14)
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-py3.14
+          path: dist-3.14/
 
-      - name: Train a small model
+      - name: Write smoke test
         shell: bash
-        # Linux: lavapipe. macOS: Metal. Windows: WARP, the software D3D12
-        # adapter, which not every runner image offers. (Dawn lists it like a
-        # GPU: asking for a fallback adapter excludes all of D3D12.)
-        continue-on-error: ${{ runner.os == 'Windows' }}
-        timeout-minutes: 10
         run: |
           cat > smoke.py <<'EOF'
           import faulthandler
           faulthandler.dump_traceback_later(300, exit=True)  # shows where it hangs
           import torch, torch_webgpu
+          print(torch_webgpu.__version__, torch.__version__)
           torch.manual_seed(0)
           x, y = torch.randn(64, 8), torch.randint(0, 3, (64,))
           net = torch.nn.Sequential(torch.nn.Linear(8, 32), torch.nn.GELU(), torch.nn.LayerNorm(32), torch.nn.Linear(32, 3))
@@ -540,5 +524,43 @@ jobs:
           print(torch.webgpu.get_device_properties(), losses[0], losses[-1])
           assert losses[-1] < 0.5 * losses[0]
           EOF
-          python smoke.py 2>&1 | tee smoke.log || {
-            tail -16 smoke.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install and import wheel (3.11)
+        shell: bash
+        run: |
+          pip install dist-3.11/*.whl
+          python -c "import torch_webgpu, torch; print(torch_webgpu.__version__, torch.__version__)"
+
+      - name: Smoke-test wheel (3.11)
+        shell: bash
+        # Linux: lavapipe. macOS: Metal. Windows: WARP, the software D3D12
+        # adapter, which not every runner image offers.
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 10
+        run: |
+          python smoke.py 2>&1 | tee smoke-3.11.log || {
+            tail -16 smoke-3.11.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install and import wheel (3.14)
+        shell: bash
+        run: |
+          pip install dist-3.14/*.whl
+          python -c "import torch_webgpu, torch; print(torch_webgpu.__version__, torch.__version__)"
+
+      - name: Smoke-test wheel (3.14)
+        shell: bash
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 10
+        run: |
+          python smoke.py 2>&1 | tee smoke-3.14.log || {
+            tail -16 smoke-3.14.log | while IFS= read -r line; do echo "::error::${line:0:900}"; done; exit 1; }
